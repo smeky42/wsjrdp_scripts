@@ -62,7 +62,7 @@ Grundlage: fachliche Notizen aus [bulk-upload-fields.html](bulk-upload-fields.ht
 | B | Please agree to the GDPR agreement | `jd.gdpr_agreement` | `true`→`Yes`, sonst `No` | alle | x | 🔁 |
 | C | Contingent Country Name | – | `CONTINGENT_COUNTRY` | alle | x | 📌 |
 | D | Contingent NSO Name | – | `CONTINGENT_NSO` | alle | x | 📌 |
-| E | Patrol ID | `patrol` | | YP, UL | | ✅ |
+| E | Patrol ID | `primary_group_id`, `patrol` | `GER` + Gruppen-ID zweistellig + Patrol-Buchstabe (A–D), Format `XXXYYZ`, z. B. `GER08A`; fehlt die Patrol → leer + Warnung | YP, UL | | ✅ |
 
 ### Person
 
@@ -77,10 +77,10 @@ Grundlage: fachliche Notizen aus [bulk-upload-fields.html](bulk-upload-fields.ht
 | L | Mother's surname at birth | `jd.mothers_surname_at_birth` | | Adult | x | ✅ |
 | M | Date of Birth | `birthday` | Datumsformat (s. o.) | alle | x | 🔁 |
 | N | Place of Birth | `jd.place_of_birth` | | Adult | x | ✅ |
-| O | Country of birth | `jd.country_of_birth` | deutscher Freitext (z. B. `Deutschland`) → Name aus Liste `Country`, siehe [A.3](#a3-länder-und-nationalität) | alle | x | 🔁 |
+| O | Country of birth | `jd.country_of_birth` | ISO-Code (z. B. `DE`) → englischer Name aus Liste `Country`, siehe [A.3](#a3-länder-und-nationalität) | alle | x | 🔁 |
 | P | Gender (please select) | `gender` | siehe [A.2 Gender](#a2-gender) | alle | x | 🔁 |
 | Q | Religion(s) | – | | | | ⬜ |
-| R | Nationality | `jd.nationality`, Fallback `passport_nationality` | beide sind deutscher Freitext (z. B. `Deutsch`) → Name aus Liste `Nationalities`, siehe [A.3 Länder](#a3-länder-und-nationalität); bei mehreren nur die erste | alle | x | 🔁 |
+| R | Nationality | `jd.nationality` (ISO-Code), Fallback `passport_nationality` (deutscher Freitext, z. B. `Deutsch`) | → englischer Name aus Liste `Nationalities`, siehe [A.3 Länder](#a3-länder-und-nationalität); bei mehreren nur die erste | alle | x | 🔁 |
 | S | National Identity Number | – | | | | ⬜ |
 
 ### Adresse & Kontakt
@@ -135,8 +135,8 @@ Alle: `true` → `I do feel comfortable` (Ausnahme **AZ**: `I feel comfortable`)
 |---|---|---|---|---|---|---|
 | BD | Prior WSJ Experience | `jd.prior_wsj_experience` | Freitext | Adult | x | ✅ |
 | BE | T-Shirt Size WSJ | `shirt_size` | siehe [A.5 T-Shirt](#a5-t-shirt) | Adult | x | 🔁 |
-| BF | Pre-selected IST for Contingent Pavilions | Tag `Preselected-IST`, `primary_group_id = 45` (BMT) | Tag vorhanden **oder** in Gruppe BMT → `Yes`, sonst `No` | IST | | 🔁 |
-| BG | Pre-selected IST for Food Houses | Tag `Preselected-IST`, `primary_group_id = 45` (BMT) | gleiche Regel wie BF | IST | | 🔁 |
+| BF | Pre-selected IST for Contingent Pavilions | Tag `Preallocated-IST` | Tag vorhanden → `Yes`, sonst `No` (auch BMT) | IST | | 🔁 |
+| BG | Pre-selected IST for Food Houses | Tag `Foodhouse-Team` | Tag vorhanden → `Yes`, sonst `No` (auch BMT) | IST | | 🔁 |
 | BH | Car registration number | `jd.vehicle_registration_number` | | Adult | | ✅ |
 
 ### Erziehungsberechtigte (nur YP)
@@ -235,11 +235,11 @@ Bei allen Personen ist der Notfallkontakt der feste CMT-Kontakt (`CMT_EMERGENCY_
 | Sp. | Template-Feld | DB-Quelle | Umwandlung | Rollen | Pflicht | Status |
 |---|---|---|---|---|---|---|
 | EC | Health & Diet (Überschrift) | | | | | ⬜ |
-| ED | Any dietary requirements or preferences? | `diet`, `jd.dietary_requirements` | `Yes`, wenn `diet ≠ omnivorous` oder `dietary_requirements` gesetzt ist, sonst `No` | alle | x | 🔁 |
+| ED | Any dietary requirements or preferences? | `diet`, `jd.dietary_details` | `Yes`, wenn `diet ≠ omnivorous` oder `dietary_details` gesetzt ist, sonst `No` | alle | x | 🔁 |
 | EE | Select dietary requirements (special diet II) | `diet` | siehe [A.8 Ernährung](#a8-ernährung) | alle | | 🔁 |
-| EF | Specify special diet (special diet III) | `jd.dietary_requirements`, `jd.dietary_details` | beide Freitexte mit `; ` verbinden (leere weglassen) | alle | | 🔁 |
+| EF | Specify special diet (special diet III) | `jd.dietary_details` | Freitext; leer weglassen | alle | | 🔁 |
 
-> `jd.dietary_requirements` ist Freitext und kann der Spalte `diet` widersprechen (z. B. `diet = omnivorous` mit Freitext `Vegan`). Maßgeblich für EE ist `diet`, der Freitext landet in EF.
+> `jd.dietary_details` ist Freitext und kann der Spalte `diet` widersprechen (z. B. `diet = omnivorous` mit Freitext `Vegan`). Maßgeblich für EE ist `diet`, der Freitext landet in EF.
 
 ### Allergien
 
@@ -340,25 +340,27 @@ Die Template-Werte stammen aus den versteckten Dropdown-Blättern und müssen **
 
 Das Template hat **zwei unterschiedliche Listen**: `Country` (222 Einträge, für Y, CB, O …) und `Nationalities` (209 Einträge, für R). Die Schreibweisen weichen voneinander ab.
 
-Die DB enthält drei Arten von Länderangaben:
+Die DB enthält:
 
-- ISO-Codes in `people.country`
-- deutsche Adjektive in `jd.nationality` und `passport_nationality`
-- deutsche Ländernamen in `jd.country_of_birth` und `jd.travel_document_country`
+- ISO-Codes (ISO 3166-1 alpha-2) in `people.country` und in den Länderfeldern von `jamboree_data` (`country_of_birth`, `nationality`, `travel_document_country`, `visa_nationality_at_birth`, `visa_employer_country`, `visa_residence_country`, `visa_schengen_first_entry`)
+- deutsche Adjektive in `passport_nationality` (Fallback für die Nationalität)
 
-Alle drei brauchen eine Übersetzung.
+Übersetzung im Skript:
 
-| ISO (`country`) | Adjektiv (`nationality`) | Land (`country_of_birth`, `travel_document_country`) | `Country` (Y, O, CB) | `Nationalities` (R) |
-|---|---|---|---|---|
-| `DE` | `Deutsch` | `Deutschland` | `Germany` | `Germany` |
-| `AT` | `Österreichisch`, `Österreich` | `Österreich` | `Austria` | `Austria` |
-| `CH` | `Schweizerisch` | `Schweiz` | `Switzerland` | `Switzerland` |
-| `NL` | `Niederländisch` | `Niederlande` | `Netherlands` | `Netherlands` |
-| `PL` | `Polnisch` | `Polen` | `Poland` | `Poland` |
-| `SE` | `Schwedisch` | `Schweden` | `Sweden` | `Sweden` |
-| `US` | `US-Amerikanisch` | `USA`, `Vereinigte Staaten` | `United States of America` | `United States` |
-| `GB` | `Britisch` | `Großbritannien`, `Vereinigtes Königreich` | `United Kingdom` | `United Kingdom` |
-| `MY` | `Malaysisch` | `Malaysia` | `Malaysia` | `Malaysia` |
+1. Wert → ISO-Code: ISO-Codes direkt; sonst deutsche bzw. englische Ländernamen (CLDR über `babel`) und die deutschen Adjektive aus `GERMAN_NATIONALITY_TO_ISO`.
+2. ISO-Code → englischer Name **in der Schreibweise der Template-Liste**: `Country` für Länder (Y, O, CB, CF, CT, CX, CY), `Nationalities` für Nationalitäten (R, CG). Gesucht wird zuerst in `ISO_NAME_ALIASES` (abweichende Schreibweisen), dann im englischen CLDR-Namen. Verglichen wird ohne Groß-/Kleinschreibung, Akzente, Satzzeichen, `&`/`and` und `St.`/`Saint`.
+
+Beispiele:
+
+| ISO | `Country` (Y, O, CB …) | `Nationalities` (R, CG) |
+|---|---|---|
+| `DE` | `Germany` | `Germany` |
+| `US` | `United States of America` | `United States` |
+| `CZ` | `Czechia` | `Czech Republic` |
+| `KR` | `Korea, Republic of` | `Korea  Rep` |
+| `TR` | `Türkiye` | `Turkey` |
+
+Alle Einträge beider Listen sind über einen ISO-Code erreichbar, außer `Republic of Somaliland` (kein ISO-Code). Gebiete ohne Eintrag in der Liste (z. B. `XK` Kosovo, `GI` Gibraltar) bleiben leer und kommen in die Warnliste.
 
 - Die Übersetzung ignoriert Groß- und Kleinschreibung und Leerzeichen am Rand (z. B. `deutsch`).
 - Unbekannte Werte werden nicht geraten. Das Skript lässt die Zelle leer und schreibt den Wert in eine Warnliste, damit die Tabelle ergänzt werden kann.
@@ -421,8 +423,9 @@ Entspricht `LANGUAGE_EXPORT_MAP` im Modell.
 | `vegan` | `Vegan` |
 | `halal` | `Halal` |
 | `kosher` | `Kosher` |
-| `omnivorous` und `jd.dietary_requirements` oder `jd.dietary_details` gesetzt | `Other` |
-| – | `Hinduism - no beef` (keine Quelle in der DB) |
+| `omnivorous` und `jd.dietary_details` gesetzt | `Other` |
+| `hinduism_no_beef` | `Hinduism - no beef` |
+| `other` | `Other` |
 
 ### A.9 Allergie-Schweregrad
 
@@ -461,7 +464,7 @@ Mehrere Werte werden in der Reihenfolge des Arrays übersetzt und mit `; ` verbu
 | 2 | Datumsformat | M, BZ, CA | Ist `yyyy/mm/dd` korrekt? (Kopfzeile und Beschreibung widersprechen sich.) | ja korrekt |
 | 3 | Patrol ID | E | Es gibt kein Feld. Woher kommt die Patrol ID (Dropdown für ULs)? | muss noch impleniert werden |
 | 4 | Begleitperson (AC) | AB–AE | Wie heißt der Tag, und wie ist die AC-Person der YP zugeordnet? | ist so selten, der fall, dass das händisch nachgetragen wird wenn es fünf ULs gibt |
-| 5 | Pre-selected IST | BF, BG | Über welche Gruppe oder welchen Tag werden Pavillon- und Food-House-IST erkannt? | Alle Personen die den Tag "Preselected-IST" haben oder in der Gruppe BMT sind  |
+| 5 | Pre-selected IST | BF, BG | Über welche Gruppe oder welchen Tag werden Pavillon- und Food-House-IST erkannt? | Tag `Preallocated-IST` → Pavilions, Tag `Foodhouse-Team` → Food Houses; niemand hat beide (sonst Warnung). BMT bekommt `No`. |
 | 6 | Konstanten | C, D, AF, BQ–BV, DP–EB | Welche Werte gelten für den CMT-Notfallkontakt (Name, E-Mail, Telefon)? Native Language `German`? | Name: Notfalltelefon, E-mail: notfallkontakt@worldscoutjamboree.de, Telefon: TODO  |
 | 7 | E-Mail | Z | Für YP nur bei Visum? Für IST und CMT die Jamboree-Adresse (`additional_info.wsjrdp_email`)? | immer ausfüllen mit der primary mail um später ein mapping zu haben  |
 | 8 | Telefon | AA, BO | Welches Label hat Vorrang? Müssen die Nummern in ein internationales Format gebracht werden? | kontante Telefonnummer: TODO  |
@@ -528,7 +531,7 @@ Erwartete Werte für ausgewählte Spalten. Namen, Dokumentnummern und andere Fre
 | CE / CF | Place / Country of Birth (Visa) | leer | befüllt (`Germany`); Person steht in der Warnliste für Visa-Details |
 | ED | Dietary requirements? | `Yes` (Freitext gesetzt) | `Yes` (`vegetarian`) |
 | EE | Special diet II | `Other` | `Vegetarian` |
-| EF | Special diet III | `dietary_requirements; dietary_details` | `dietary_requirements` |
+| EF | Special diet III | `dietary_details` | `–` |
 | EG | Any allergies? | `Yes` | `Yes` |
 | EH / EI | Milk | `Yes` / `Medium response …` | `Yes` / `Medium response …` |
 | EJ / EK | Casein | `Yes` / `Severe anaphylactic …` | `No` / leer |

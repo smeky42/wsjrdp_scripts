@@ -1,7 +1,9 @@
 #!/usr/bin/env -S uv run
 """Fill the Jamboree Poland 2027 bulk upload template from the Hitobito DB.
 
-The mapping below follows bulk-upload-fields.md.
+The mapping below follows bulk-upload-fields.md. One file (or several parts,
+if the group is too large) is written per Hitobito group, based on each
+person's primary group, into a dated folder next to this script.
 """
 
 from __future__ import annotations
@@ -9,11 +11,14 @@ from __future__ import annotations
 import argparse
 import dataclasses
 import datetime
+import functools
 import pathlib
 import re
+import unicodedata
 from collections.abc import Callable
 from typing import Any
 
+import babel
 import openpyxl
 import pandas as pd
 import wsjrdp2027
@@ -21,6 +26,7 @@ from psycopg import sql
 
 
 TEMPLATE_PATH = pathlib.Path(__file__).with_name("Bulk-Upload-Template.XLSX")
+OUT_DIR = str(pathlib.Path(__file__).parent / "bulk_upload__{{ filename_suffix }}")
 SHEET_NAME = "Import Data"
 HEADER_ROW = 2
 FIRST_DATA_ROW = 5
@@ -28,6 +34,8 @@ FIRST_DATA_ROW = 5
 MAX_ROWS_PER_FILE = 201
 
 EXPORTED_ROLES = ("YP", "UL", "IST", "CMT")
+# BMT people are uploaded as IST, unless their wsj_role is JPT.
+BMT_ROLE = "BMT"
 
 # Roles per field, colour-coded in the template header.
 ALL = ["YP", "UL", "IST", "CMT"]  # red
@@ -36,14 +44,20 @@ ADULTS = ["UL", "CMT", "IST"]  # yellow
 IST = ["IST"]  # green
 YP = ["YP"]  # pink
 
+# For testing: only export these person ids (empty = everyone). --id overrides.
+TEST_IDS: list[int] = [2, 3, 2000]
+
 # ---------------------------------------------------------------------------
 # Constants
 # ---------------------------------------------------------------------------
 
 CONTINGENT_COUNTRY = "Germany"
+# Patrol ID "XXXYYZ": country code, primary group id (2 digits), patrol letter.
+PATROL_ID_PREFIX = "DEU"
+PATROL_LETTERS = ("A", "B", "C", "D")
 CONTINGENT_NSO = "Germany - Ring deutscher Pfadfinder*innenverbände"
 NATIVE_LANGUAGE = "German"
-CONTINGENT_PHONE = "+4917TODO"
+CONTINGENT_PHONE = ""
 
 RDP_ADDRESS_1 = "c/o Ring deutscher Pfadfinder*innenverbände e.V. (rdp)"
 RDP_ADDRESS_2 = "Chausseestraße 128/129"
@@ -59,8 +73,16 @@ EMERGENCY_RELATIONSHIP_OTHER = "Contingent Management Team"
 EMERGENCY_NATIONALITY = "Germany"
 EMERGENCY_EMAIL = "notfallkontakt@worldscoutjamboree.de"
 
-PRESELECTED_IST_TAG = "Preselected-IST"
-BMT_GROUP_ID = 45
+# Confirmations on the page "Daten für den Veranstalter"; missing ones are
+# reported in the warnings file.
+CONFIRMATIONS = {
+    "gdpr_agreement": "Datenschutzbestimmungen des Jamboree-Veranstalters akzeptiert",
+    "jamboree_data_confirmed": "Angaben sind vollständig und wahrheitsgetreu",
+}
+
+# "Pre-selected IST for Contingent Pavilions" / "... for Food Houses".
+PREALLOCATED_IST_TAG = "Preallocated-IST"
+FOODHOUSE_TEAM_TAG = "Foodhouse-Team"
 
 # ---------------------------------------------------------------------------
 # Value lists (DB -> template)
@@ -75,20 +97,48 @@ SUB_CATEGORY = {
 
 GENDER = {"w": "Female", "m": "Male", "d": "Other"}
 
-ISO_TO_COUNTRY = {
-    "DE": "Germany",
-    "AT": "Austria",
-    "CH": "Switzerland",
-    "NL": "Netherlands",
-    "PL": "Poland",
-    "SE": "Sweden",
-    "US": "United States of America",
-    "GB": "United Kingdom",
-    "MY": "Malaysia",
-}
-ISO_TO_NATIONALITY = ISO_TO_COUNTRY | {"US": "United States"}
+# Country names are written as spelled in the template lists: the dropdown of
+# "Country" for countries, the dropdown of "Nationality" for nationalities.
+COUNTRY_LIST = "Country"
+NATIONALITY_LIST = "Nationality"
 
-# Lower-case German country names and nationality adjectives -> ISO code.
+# English (CLDR) names per ISO 3166 alpha-2 code.
+ISO_TO_ENGLISH = {
+    iso: name
+    for iso, name in babel.Locale("en").territories.items()
+    if len(iso) == 2 and iso.isalpha()
+}
+
+# Template spellings that differ from the English name, in order of preference.
+ISO_NAME_ALIASES = {
+    "BN": ["Brunei", "Brunei Darussalam"],
+    "CD": ["Congo Dem Rep", "Democratic Republic of the Congo"],
+    "CG": ["Congo Rep", "Republic of the Congo"],
+    "CI": ["Ivory Coast", "Côte d'Ivoire"],
+    "CV": ["Cape Verde", "Cabo Verde"],
+    "CZ": ["Czech Republic", "Czechia"],
+    "FO": ["Faeroe Islands", "Faroe Islands"],
+    "HK": ["Hong Kong Special Administrative Region of China", "Hong Kong"],
+    "KP": ["Korea Dem Rep", "Korea (Democratic People's Republic of)"],
+    "KR": ["Korea Rep", "Korea, Republic of"],
+    "LA": ["Laos", "Lao People's Democratic Republic"],
+    "MK": ["Macedonia", "North Macedonia"],
+    "MM": ["Myanmar"],
+    "MO": ["Macao Special Administrative Region of China", "Macao"],
+    "PS": ["Palestine"],
+    "RU": ["Russia", "Russian Federation"],
+    "SY": ["Syria", "Syrian Arab Republic"],
+    "SZ": ["Swaziland", "Eswatini"],
+    "TL": ["East Timor", "Timor-Leste"],
+    "TR": ["Turkey", "Türkiye"],
+    "US": ["United States", "United States of America"],
+    "VA": ["Holy See", "Vatican City"],
+    "VC": ["St. Vincent and the Grenadines"],
+    "VN": ["Vietnam", "Viet Nam"],
+}
+
+# Lower-case German country names and nationality adjectives -> ISO code, for
+# free text values (in addition to the German and English CLDR names).
 GERMAN_COUNTRY_TO_ISO = {
     "deutschland": "DE",
     "österreich": "AT",
@@ -183,6 +233,8 @@ DIET = {
     "vegan": "Vegan",
     "halal": "Halal",
     "kosher": "Kosher",
+    "hinduism_no_beef": "Hinduism - no beef",
+    "other": "Other",
 }
 
 ALLERGY_SEVERITY = {
@@ -259,7 +311,8 @@ class Person:
 
     @property
     def role(self) -> str:
-        return self.row["wsj_role"]
+        role = self.row["wsj_role"]
+        return "IST" if role == BMT_ROLE else role
 
     def __getitem__(self, key: str) -> Any:
         return self.row.get(key)
@@ -273,7 +326,15 @@ class Person:
 
     def warn(self, cell_name: str, message: str) -> None:
         self.warnings.append(
-            {"id": self.id, "role": self.role, "cell": cell_name, "message": message}
+            {
+                "id": self.id,
+                "first_name": self["first_name"],
+                "last_name": self["last_name"],
+                "role": self.role,
+                "primary_group_id": self["primary_group_id"],
+                "cell": cell_name,
+                "message": message,
+            }
         )
 
 
@@ -354,40 +415,83 @@ def allergy_severity(key: str) -> Callable[[Person], str | None]:
     return value
 
 
+def name_key(name: str) -> str:
+    """Comparison key for country names: no case, accents, punctuation, "&" or "St."."""
+    text = unicodedata.normalize("NFKD", name.casefold())
+    text = "".join(c for c in text if not unicodedata.combining(c))
+    text = re.sub(r"\bst\.", "saint", text.replace("&", " and "))
+    return " ".join(re.sub(r"[^\w\s]", " ", text).split())
+
+
+@functools.cache
+def template_list(cell_name: str) -> dict[str, str]:
+    """Values of the dropdown of *cell_name*, by :func:`name_key`."""
+    wb = openpyxl.load_workbook(TEMPLATE_PATH)
+    ws = wb[SHEET_NAME]
+    column = next(c for f, c in map_fields_to_columns(ws) if f.cell_name == cell_name)
+    return {name_key(v): v.strip() for v in load_dropdown_values(wb, ws)[column]}
+
+
+@functools.cache
+def name_to_iso() -> dict[str, str]:
+    result = {}
+    for locale in ("en", "de"):
+        for iso, name in babel.Locale(locale).territories.items():
+            if iso in ISO_TO_ENGLISH:
+                result.setdefault(name_key(name), iso)
+    return result
+
+
+def iso_to_template_name(iso: str, list_cell: str) -> str | None:
+    names = template_list(list_cell)
+    for candidate in [*ISO_NAME_ALIASES.get(iso, []), ISO_TO_ENGLISH.get(iso)]:
+        if candidate and (name := names.get(name_key(candidate))):
+            return name
+    return None
+
+
 def translate(
     p: Person,
     cell_name: str,
     raw: str | None,
+    list_cell: str,
     to_iso: dict[str, str],
-    iso_to_name: dict[str, str],
 ) -> str | None:
+    """ISO code (or German/English name) -> English name of the template list."""
     if not raw:
         return None
     first = raw.split(",")[0].strip()
-    for name in iso_to_name.values():
-        if first.casefold() == name.casefold():
-            return name
-    iso = first.upper() if first.upper() in iso_to_name else to_iso.get(first.lower())
-    if iso is None or iso not in iso_to_name:
+    iso = (
+        first.upper()
+        if first.upper() in ISO_TO_ENGLISH
+        else to_iso.get(first.lower()) or name_to_iso().get(name_key(first))
+    )
+    if iso is None:
         p.warn(cell_name, f"Unbekannter Wert {raw!r}")
         return None
-    return iso_to_name[iso]
+    if (name := iso_to_template_name(iso, list_cell)) is None:
+        p.warn(cell_name, f"{raw!r} ({iso}) fehlt in der Liste {list_cell!r}")
+    return name
 
 
 def country_of_residence(p: Person) -> str | None:
-    return translate(p, "Country", p["country"] or "DE", {}, ISO_TO_COUNTRY)
+    return translate(p, "Country", p["country"] or "DE", COUNTRY_LIST, {})
 
 
 def nationality(p: Person) -> str | None:
     raw = p.jd("nationality") or p["passport_nationality"]
-    return translate(
-        p, "Nationality", raw, GERMAN_NATIONALITY_TO_ISO, ISO_TO_NATIONALITY
-    )
+    return translate(p, "Nationality", raw, NATIONALITY_LIST, GERMAN_NATIONALITY_TO_ISO)
 
 
 def jd_country(key: str, cell_name: str) -> Callable[[Person], str | None]:
     return lambda p: translate(
-        p, cell_name, p.jd(key), GERMAN_COUNTRY_TO_ISO, ISO_TO_COUNTRY
+        p, cell_name, p.jd(key), COUNTRY_LIST, GERMAN_COUNTRY_TO_ISO
+    )
+
+
+def jd_nationality(key: str, cell_name: str) -> Callable[[Person], str | None]:
+    return lambda p: translate(
+        p, cell_name, p.jd(key), NATIONALITY_LIST, GERMAN_NATIONALITY_TO_ISO
     )
 
 
@@ -430,11 +534,34 @@ def shirt_size(p: Person) -> str | None:
     return size
 
 
-def preselected_ist(p: Person) -> str:
-    return yes_no(
-        PRESELECTED_IST_TAG in (p["tags"] or [])
-        or p["primary_group_id"] == BMT_GROUP_ID
-    )
+def patrol_id(p: Person) -> str | None:
+    letter = (p["patrol"] or "").strip().upper()
+    group_id = p["primary_group_id"]
+    if letter not in PATROL_LETTERS:
+        p.warn("Patrol ID", f"Keine gültige Patrol: {p['patrol']!r}")
+        return None
+    if group_id is None or not 0 <= group_id <= 99:
+        p.warn("Patrol ID", f"Gruppen-ID nicht zweistellig: {group_id!r}")
+        return None
+    return f"{PATROL_ID_PREFIX}{group_id:02d}{letter}"
+
+
+def has_tag(p: Person, *tags: str) -> bool:
+    return any(tag in (p["tags"] or []) for tag in tags)
+
+
+# BMT (primary group 45) is not pre-selected, only the tags count.
+def preselected_ist_food_houses(p: Person) -> str:
+    return yes_no(has_tag(p, FOODHOUSE_TEAM_TAG))
+
+
+def preselected_ist_pavilions(p: Person) -> str:
+    if has_tag(p, PREALLOCATED_IST_TAG) and has_tag(p, FOODHOUSE_TEAM_TAG):
+        p.warn(
+            "Pre-selected IST for Contingent Pavilions",
+            f"Hat beide Tags {PREALLOCATED_IST_TAG!r} und {FOODHOUSE_TEAM_TAG!r}",
+        )
+    return yes_no(has_tag(p, PREALLOCATED_IST_TAG))
 
 
 def guardian_given_name(p: Person) -> str | None:
@@ -463,16 +590,13 @@ def free_texts(*keys: str) -> Callable[[Person], str | None]:
 
 def has_dietary_requirements(p: Person) -> str:
     return yes_no(
-        p["diet"] not in (None, "omnivorous")
-        or bool(p.jd("dietary_requirements") or p.jd("dietary_details"))
+        p["diet"] not in (None, "omnivorous") or bool(p.jd("dietary_details"))
     )
 
 
 def special_diet(p: Person) -> str | None:
     diet = p["diet"] or "omnivorous"
-    if diet == "omnivorous" and (
-        p.jd("dietary_requirements") or p.jd("dietary_details")
-    ):
+    if diet == "omnivorous" and p.jd("dietary_details"):
         return "Other"
     return DIET.get(diet)
 
@@ -538,7 +662,7 @@ FIELDS: list[Field] = [
     Field("Please agree to the GDPR agreement", jd_yes_no("gdpr_agreement"), ALL),
     Field("Contingent Country Name", CONTINGENT_COUNTRY, ALL),
     Field("Contingent NSO Name", CONTINGENT_NSO, ALL),
-    Field("Patrol ID", column("patrol"), YP_UL),
+    Field("Patrol ID", patrol_id, YP_UL),
     # Person
     Field("First Name", column("first_name"), ALL),
     Field("Last Name", column("last_name"), ALL),
@@ -697,8 +821,8 @@ FIELDS: list[Field] = [
     # Other
     Field("Prior WSJ Experience", jd("prior_wsj_experience"), ADULTS),
     Field("T-Shirt Size WSJ", shirt_size, ADULTS),
-    Field("Pre-selected IST for Contingent Pavilions", preselected_ist, IST),
-    Field("Pre-selected IST for Food Houses", preselected_ist, IST),
+    Field("Pre-selected IST for Contingent Pavilions", preselected_ist_pavilions, IST),
+    Field("Pre-selected IST for Food Houses", preselected_ist_food_houses, IST),
     Field(
         "If you arrive by car or have a car available during your stay, "
         "please state your registration number (number plate) here.",
@@ -762,7 +886,12 @@ FIELDS: list[Field] = [
     ),
     Field(
         "Nationality at birth if different than the country of birth",
-        only_with_visa(jd("visa_nationality_at_birth")),
+        only_with_visa(
+            jd_nationality(
+                "visa_nationality_at_birth",
+                "Nationality at birth if different than the country of birth",
+            )
+        ),
         ALL,
     ),
     Field(
@@ -936,7 +1065,7 @@ FIELDS: list[Field] = [
     ),
     Field(
         "Please specify your special diet (special diet III)",
-        free_texts("dietary_requirements", "dietary_details"),
+        free_texts("dietary_details"),
         ALL,
     ),
     # Allergies
@@ -1140,14 +1269,14 @@ SELECT
   p.additional_contact_name_a, p.additional_contact_email_a,
   p.medical_preexisting_conditions, p.medical_continuous_medication,
   p.medical_stiko_vaccinations,
-  p.jamboree_data,
+  p.jamboree_data, p.jamboree_data_confirmed,
   ARRAY(
     SELECT t.name FROM taggings g JOIN tags t ON t.id = g.tag_id
     WHERE g.taggable_type = 'Person' AND g.taggable_id = p.id
   ) AS tags
 FROM people p
 WHERE p.status = 'confirmed' AND p.wsj_role = ANY({roles}) {id_filter}
-ORDER BY array_position({roles}, p.wsj_role), p.id
+ORDER BY array_position({roles}, replace(p.wsj_role, 'BMT', 'IST')), p.id
 {limit}
 """
 
@@ -1156,7 +1285,7 @@ def load_people(
     conn: Any, *, ids: list[int] | None, limit: int | None
 ) -> list[dict[str, Any]]:
     query = sql.SQL(PEOPLE_QUERY).format(
-        roles=sql.Literal(list(EXPORTED_ROLES)),
+        roles=sql.Literal([*EXPORTED_ROLES, BMT_ROLE]),
         id_filter=sql.SQL("AND p.id = ANY({})").format(sql.Literal(ids))
         if ids
         else sql.SQL(""),
@@ -1165,12 +1294,31 @@ def load_people(
     return wsjrdp2027.pg_select_dict_rows(conn, query)
 
 
+def load_groups(conn: Any) -> list[dict[str, Any]]:
+    return wsjrdp2027.pg_select_dict_rows(
+        conn, "SELECT id, name, short_name FROM groups ORDER BY name, id"
+    )
+
+
 def count_confirmed_without_role(conn: Any) -> int:
     rows = wsjrdp2027.pg_select_dict_rows(
         conn,
         "SELECT count(*) AS n FROM people WHERE status = 'confirmed' AND wsj_role IS NULL",
     )
     return rows[0]["n"]
+
+
+def count_confirmed_skipped_roles(conn: Any) -> dict[str, int]:
+    """Confirmed people whose wsj_role is not exported (e.g. JPT)."""
+    rows = wsjrdp2027.pg_select_dict_rows(
+        conn,
+        sql.SQL(
+            "SELECT wsj_role, count(*) AS n FROM people "
+            "WHERE status = 'confirmed' AND wsj_role IS NOT NULL "
+            "AND NOT (wsj_role = ANY({roles})) GROUP BY wsj_role ORDER BY wsj_role"
+        ).format(roles=sql.Literal([*EXPORTED_ROLES, BMT_ROLE])),
+    )
+    return {r["wsj_role"]: r["n"] for r in rows}
 
 
 # ---------------------------------------------------------------------------
@@ -1235,14 +1383,28 @@ def compute_value(field: Field, person: Person) -> Any:
     return value
 
 
-def is_allowed(field: Field, value: Any, allowed: set[str]) -> bool:
+def dropdown_value(field: Field, value: Any, allowed: set[str]) -> Any | None:
+    """*value* as spelled in the dropdown (ignoring whitespace), else `None`."""
     if normalize(field.cell_name) in {normalize(n) for n in MULTI_VALUE_CELLS}:
-        return all(part in allowed for part in str(value).split(MULTI_VALUE_SEP))
-    return str(value) in allowed
+        ok = all(part in allowed for part in str(value).split(MULTI_VALUE_SEP))
+        return value if ok else None
+    return {normalize(a): a for a in allowed}.get(normalize(str(value)))
+
+
+def group_file_label(group: dict[str, Any] | None) -> str:
+    if group is None:
+        return "ohne_gruppe"
+    name = group["short_name"] or group["name"] or ""
+    slug = re.sub(r"[^A-Za-z0-9]+", "_", name).strip("_")[:50]
+    return f"{group['id']:03d}_{slug}" if slug else f"{group['id']:03d}"
 
 
 def write_file(
-    ctx: wsjrdp2027.WsjRdpContext, people: list[Person], part: int, n_parts: int
+    ctx: wsjrdp2027.WsjRdpContext,
+    people: list[Person],
+    label: str,
+    part: int,
+    n_parts: int,
 ) -> pathlib.Path:
     wb = openpyxl.load_workbook(TEMPLATE_PATH)
     ws = wb[SHEET_NAME]
@@ -1252,20 +1414,67 @@ def write_file(
     for row_index, person in enumerate(people, start=FIRST_DATA_ROW):
         for field, column in columns:
             value = compute_value(field, person)
-            if (
-                value is not None
-                and column in dropdowns
-                and not is_allowed(field, value, dropdowns[column])
-            ):
-                person.warn(field.cell_name, f"Wert nicht in Dropdown-Liste: {value!r}")
-                value = None
+            if value is not None and column in dropdowns:
+                allowed_value = dropdown_value(field, value, dropdowns[column])
+                if allowed_value is None:
+                    person.warn(
+                        field.cell_name, f"Wert nicht in Dropdown-Liste: {value!r}"
+                    )
+                value = allowed_value
             ws.cell(row=row_index, column=column, value=value)
 
     suffix = f"__part{part:02d}of{n_parts:02d}" if n_parts > 1 else ""
-    out_path = ctx.make_out_path(f"bulk_upload__{{{{ filename_suffix }}}}{suffix}.xlsx")
+    out_path = ctx.make_out_path(f"bulk_upload__{label}{suffix}.xlsx")
     wb.save(out_path)
     ctx.logger.info("Wrote %s (%d people)", out_path, len(people))
     return out_path
+
+
+def warn_missing_confirmations(person: Person) -> None:
+    values = {
+        "gdpr_agreement": person.flag("gdpr_agreement"),
+        "jamboree_data_confirmed": person["jamboree_data_confirmed"] is True,
+    }
+    # One row per person, even if both confirmations are missing.
+    missing = [label for key, label in CONFIRMATIONS.items() if not values[key]]
+    if missing:
+        person.warn(" + ".join(missing), "Nein / nicht bestätigt")
+
+
+def warnings_dataframe(
+    ctx: wsjrdp2027.WsjRdpContext,
+    warnings: list[dict[str, Any]],
+    group_by_id: dict[int, dict[str, Any]],
+) -> pd.DataFrame:
+    base_url = (ctx.config.hitobito_url or "").rstrip("/")
+
+    def profile_url(w: dict[str, Any]) -> str:
+        group_id = w["primary_group_id"]
+        if group_id is None:
+            return f"{base_url}/people/{w['id']}"
+        return f"{base_url}/groups/{group_id}/people/{w['id']}"
+
+    def group_name(w: dict[str, Any]) -> str | None:
+        group = group_by_id.get(w["primary_group_id"])
+        return group["name"] if group else None
+
+    df = pd.DataFrame(warnings)
+    df.insert(0, "profile_url", [profile_url(w) for w in warnings])
+    df.insert(1, "group_name", [group_name(w) for w in warnings])
+    columns = ["profile_url", "group_name", "first_name", "last_name"]
+    return df[columns + [c for c in df.columns if c not in columns]]
+
+
+def write_group_files(
+    ctx: wsjrdp2027.WsjRdpContext, people: list[Person], label: str
+) -> int:
+    chunks = [
+        people[i : i + MAX_ROWS_PER_FILE]
+        for i in range(0, len(people), MAX_ROWS_PER_FILE)
+    ]
+    for part, chunk in enumerate(chunks, start=1):
+        write_file(ctx, chunk, label, part, len(chunks))
+    return len(chunks)
 
 
 def main() -> None:
@@ -1278,36 +1487,65 @@ def main() -> None:
         help="Only export this person id (repeatable)",
     )
     p.add_argument("--limit", type=int, help="Export at most this many people")
-    ctx = wsjrdp2027.WsjRdpContext(__file__=__file__, argument_parser=p)
+    ctx = wsjrdp2027.WsjRdpContext(out_dir=OUT_DIR, argument_parser=p)
     args = ctx.parsed_args
 
     with ctx:
-        ctx.configure_log_file(
-            ctx.make_out_path("bulk_upload__{{ filename_suffix }}.log")
-        )
+        ctx.configure_log_file(ctx.make_out_path("bulk_upload.log"))
         with ctx.hitobito_psycopg_connection(read_only=True) as conn:
-            rows = load_people(conn, ids=args.ids, limit=args.limit)
+            ids = args.ids or TEST_IDS
+            if ids:
+                ctx.logger.warning("Nur Personen mit den IDs %s werden exportiert", ids)
+            rows = load_people(conn, ids=ids, limit=args.limit)
+            groups = load_groups(conn)
             if n := count_confirmed_without_role(conn):
                 ctx.logger.warning(
                     "%d bestätigte Personen ohne wsj_role werden nicht exportiert", n
+                )
+            if skipped := count_confirmed_skipped_roles(conn):
+                ctx.logger.info(
+                    "Nicht exportierte wsj_role (werden ignoriert): %s",
+                    ", ".join(f"{role}={n}" for role, n in skipped.items()),
                 )
 
         warnings: list[dict[str, Any]] = []
         people = [Person(row, warnings) for row in rows]
         ctx.logger.info("Loaded %d people", len(people))
+        for person in people:
+            warn_missing_confirmations(person)
 
-        chunks = [
-            people[i : i + MAX_ROWS_PER_FILE]
-            for i in range(0, len(people), MAX_ROWS_PER_FILE)
-        ]
-        for part, chunk in enumerate(chunks, start=1):
-            write_file(ctx, chunk, part, len(chunks))
+        people_by_group: dict[int | None, list[Person]] = {}
+        for person in people:
+            people_by_group.setdefault(person["primary_group_id"], []).append(person)
+
+        group_by_id = {g["id"]: g for g in groups}
+        n_files = 0
+        for group in groups:
+            group_people = people_by_group.pop(group["id"], [])
+            if not group_people:
+                ctx.logger.debug("Skipping group %s (no people)", group["id"])
+                continue
+            n_files += write_group_files(ctx, group_people, group_file_label(group))
+
+        # People whose primary group is missing or unknown.
+        orphans = [p for ps in people_by_group.values() for p in ps]
+        if orphans:
+            ctx.logger.warning(
+                "%d Personen ohne (bekannte) primäre Gruppe: %s",
+                len(orphans),
+                sorted(
+                    {p["primary_group_id"] for p in orphans} - group_by_id.keys(),
+                    key=str,
+                ),
+            )
+            n_files += write_group_files(ctx, orphans, group_file_label(None))
+        ctx.logger.info("Wrote %d files to %s", n_files, ctx.out_dir)
 
         if warnings:
-            warnings_path = ctx.make_out_path(
-                "bulk_upload__{{ filename_suffix }}__warnings.xlsx"
+            warnings_path = ctx.make_out_path("bulk_upload__warnings.xlsx")
+            wsjrdp2027.write_dataframe_to_xlsx(
+                warnings_dataframe(ctx, warnings, group_by_id), warnings_path
             )
-            wsjrdp2027.write_dataframe_to_xlsx(pd.DataFrame(warnings), warnings_path)
             ctx.logger.warning("%d Warnungen, siehe %s", len(warnings), warnings_path)
 
 
