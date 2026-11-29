@@ -36,6 +36,10 @@ MAX_ROWS_PER_FILE = 201
 EXPORTED_ROLES = ("YP", "UL", "IST", "CMT")
 # BMT people are uploaded as IST, unless their wsj_role is JPT.
 BMT_ROLE = "BMT"
+BMT_GROUP_ID = 45
+# People with a registration number are already registered with the organiser
+# and are not uploaded again.
+REGISTRATION_NUMBER_COLUMN = "wsj_registration_number"
 
 # Roles per field, colour-coded in the template header.
 ALL = ["YP", "UL", "IST", "CMT"]  # red
@@ -45,7 +49,9 @@ IST = ["IST"]  # green
 YP = ["YP"]  # pink
 
 # For testing: only export these person ids (empty = everyone). --id overrides.
-TEST_IDS: list[int] = [2, 3, 2000]
+# TEST_IDS: list[int] = [2, 3, 2000]
+TEST_IDS: list[int] = []
+
 
 # ---------------------------------------------------------------------------
 # Constants
@@ -93,6 +99,15 @@ SUB_CATEGORY = {
     "UL": "Adult Patrol Leaders",
     "IST": "International Service Team",
     "CMT": "Contingent Management Team",
+}
+
+# Places per registration role, as given by the organiser.
+ALLOCATION = {
+    "Adult Patrol Leaders": 148,
+    "Contingent Management Team": 43,
+    "Head of Contingent": 1,
+    "International Service Team": 219,
+    "Youth Participants": 1332,
 }
 
 GENDER = {"w": "Female", "m": "Male", "d": "Other"}
@@ -1260,9 +1275,59 @@ FIELDS: list[Field] = [
 # Database
 # ---------------------------------------------------------------------------
 
+# Like Wsjrdp2027::Person#default_wsj_role in Hitobito: without a stored
+# wsj_role, the role comes from the role types held in the primary group.
+ROLE_TYPE_TO_WSJ_ROLE = {
+    "Group::Extern::Member": "EXT",
+    "Group::Extern::FinanceAccountant": "EXT",
+    "Group::Extern::FinanceAuditor": "EXT",
+    "Group::Ist::Leader": "IST",
+    "Group::Ist::Member": "IST",
+    "Group::Root::HeadOfContingent": "CMT",
+    "Group::Root::ExtendedHeadOfContingent": "CMT",
+    "Group::Root::Leader": "CMT",
+    "Group::Root::Member": "CMT",
+    "Group::Unit::Leader": "UL",
+    "Group::Unit::Member": "YP",
+    "Group::Unit::UnapprovedLeader": "UL",
+}
+
+# Confirmed people with their effective wsj_role: stored, else IST in the
+# BMT group, else derived from the roles.
+CONFIRMED_PEOPLE_CTE = """
+WITH role_map (type, wsj_role) AS (VALUES {role_map}),
+confirmed AS (
+  SELECT p.*, p.wsj_role IS NULL AS wsj_role_derived, COALESCE(
+    p.wsj_role,
+    CASE WHEN p.primary_group_id = {bmt_group_id} THEN 'IST' END,
+    (SELECT m.wsj_role FROM roles r JOIN role_map m ON m.type = r.type
+    WHERE r.person_id = p.id AND r.group_id = p.primary_group_id
+      AND r.archived_at IS NULL
+      AND (r.start_on IS NULL OR r.start_on <= current_date)
+      AND (r.end_on IS NULL OR r.end_on >= current_date)
+    ORDER BY r.id LIMIT 1)
+  ) AS effective_wsj_role
+  FROM people p
+  WHERE p.status = 'confirmed'
+)
+"""
+
+
+def confirmed_people_cte() -> sql.Composed:
+    role_map = sql.SQL(", ").join(
+        sql.SQL("({}, {})").format(sql.Literal(t), sql.Literal(r))
+        for t, r in ROLE_TYPE_TO_WSJ_ROLE.items()
+    )
+    return sql.SQL(CONFIRMED_PEOPLE_CTE).format(
+        role_map=role_map, bmt_group_id=sql.Literal(BMT_GROUP_ID)
+    )
+
+
 PEOPLE_QUERY = """
+{cte}
 SELECT
-  p.id, p.wsj_role, p.status, p.primary_group_id, p.patrol,
+  p.id, p.effective_wsj_role AS wsj_role, p.wsj_role_derived,
+  p.status, p.primary_group_id, p.patrol,
   p.first_name, p.last_name, p.nickname, p.email, p.birthday, p.gender,
   p.street, p.housenumber, p.zip_code, p.town, p.country,
   p.shirt_size, p.diet, p.passport_nationality,
@@ -1274,17 +1339,39 @@ SELECT
     SELECT t.name FROM taggings g JOIN tags t ON t.id = g.tag_id
     WHERE g.taggable_type = 'Person' AND g.taggable_id = p.id
   ) AS tags
-FROM people p
-WHERE p.status = 'confirmed' AND p.wsj_role = ANY({roles}) {id_filter}
-ORDER BY array_position({roles}, replace(p.wsj_role, 'BMT', 'IST')), p.id
+FROM confirmed p
+WHERE p.effective_wsj_role = ANY({roles}) AND NOT ({registered}) {id_filter}
+ORDER BY array_position({roles}, replace(p.effective_wsj_role, 'BMT', 'IST')), p.id
 {limit}
 """
+
+
+def has_registration_number_column(conn: Any) -> bool:
+    rows = wsjrdp2027.pg_select_dict_rows(
+        conn,
+        sql.SQL(
+            "SELECT 1 FROM information_schema.columns "
+            "WHERE table_name = 'people' AND column_name = {}"
+        ).format(sql.Literal(REGISTRATION_NUMBER_COLUMN)),
+    )
+    return bool(rows)
+
+
+def is_registered_sql(conn: Any) -> sql.Composable:
+    """SQL condition on ``p``: has a (non-blank) registration number."""
+    if not has_registration_number_column(conn):
+        return sql.SQL("false")
+    return sql.SQL("NULLIF(btrim(p.{}::text), '') IS NOT NULL").format(
+        sql.Identifier(REGISTRATION_NUMBER_COLUMN)
+    )
 
 
 def load_people(
     conn: Any, *, ids: list[int] | None, limit: int | None
 ) -> list[dict[str, Any]]:
     query = sql.SQL(PEOPLE_QUERY).format(
+        cte=confirmed_people_cte(),
+        registered=is_registered_sql(conn),
         roles=sql.Literal([*EXPORTED_ROLES, BMT_ROLE]),
         id_filter=sql.SQL("AND p.id = ANY({})").format(sql.Literal(ids))
         if ids
@@ -1300,10 +1387,30 @@ def load_groups(conn: Any) -> list[dict[str, Any]]:
     )
 
 
+def count_already_registered(conn: Any) -> dict[str, int]:
+    """Already registered people (registration number set) per role."""
+    rows = wsjrdp2027.pg_select_dict_rows(
+        conn,
+        sql.SQL(
+            "{cte} SELECT replace(p.effective_wsj_role, {bmt}, 'IST') AS role, "
+            "count(*) AS n FROM confirmed p "
+            "WHERE p.effective_wsj_role = ANY({roles}) AND {registered} GROUP BY 1"
+        ).format(
+            cte=confirmed_people_cte(),
+            bmt=sql.Literal(BMT_ROLE),
+            roles=sql.Literal([*EXPORTED_ROLES, BMT_ROLE]),
+            registered=is_registered_sql(conn),
+        ),
+    )
+    return {r["role"]: r["n"] for r in rows}
+
+
 def count_confirmed_without_role(conn: Any) -> int:
     rows = wsjrdp2027.pg_select_dict_rows(
         conn,
-        "SELECT count(*) AS n FROM people WHERE status = 'confirmed' AND wsj_role IS NULL",
+        sql.SQL(
+            "{cte} SELECT count(*) AS n FROM confirmed WHERE effective_wsj_role IS NULL"
+        ).format(cte=confirmed_people_cte()),
     )
     return rows[0]["n"]
 
@@ -1313,10 +1420,14 @@ def count_confirmed_skipped_roles(conn: Any) -> dict[str, int]:
     rows = wsjrdp2027.pg_select_dict_rows(
         conn,
         sql.SQL(
-            "SELECT wsj_role, count(*) AS n FROM people "
-            "WHERE status = 'confirmed' AND wsj_role IS NOT NULL "
-            "AND NOT (wsj_role = ANY({roles})) GROUP BY wsj_role ORDER BY wsj_role"
-        ).format(roles=sql.Literal([*EXPORTED_ROLES, BMT_ROLE])),
+            "{cte} SELECT effective_wsj_role AS wsj_role, count(*) AS n FROM confirmed "
+            "WHERE effective_wsj_role IS NOT NULL "
+            "AND NOT (effective_wsj_role = ANY({roles})) "
+            "GROUP BY effective_wsj_role ORDER BY effective_wsj_role"
+        ).format(
+            cte=confirmed_people_cte(),
+            roles=sql.Literal([*EXPORTED_ROLES, BMT_ROLE]),
+        ),
     )
     return {r["wsj_role"]: r["n"] for r in rows}
 
@@ -1465,6 +1576,44 @@ def warnings_dataframe(
     return df[columns + [c for c in df.columns if c not in columns]]
 
 
+def allocation_summary(
+    people: list[Person], used_by_role: dict[str, int]
+) -> pd.DataFrame:
+    """Per registration role: Allocation, Invited (in the Excel files), Used
+    (registration number set) and Remaining = Allocation - Used - Invited."""
+    invited = pd.Series([SUB_CATEGORY[p.role] for p in people]).value_counts()
+    used = {SUB_CATEGORY[role]: n for role, n in used_by_role.items()}
+    roles = list(ALLOCATION) + sorted(
+        (set(invited.index) | set(used)) - set(ALLOCATION)
+    )
+    df = pd.DataFrame(
+        {
+            "Registration Role": roles,
+            "Allocation": [ALLOCATION.get(r, 0) for r in roles],
+            "Invited": [int(invited.get(r, 0)) for r in roles],
+            "Used": [used.get(r, 0) for r in roles],
+        }
+    )
+    df["Remaining"] = df["Allocation"] - df["Used"] - df["Invited"]
+    total = df.drop(columns="Registration Role").sum()
+    df.loc[len(df)] = ["Total", *total]
+    return df
+
+
+def log_allocation_summary(ctx: wsjrdp2027.WsjRdpContext, df: pd.DataFrame) -> None:
+    ctx.logger.info(
+        "Personen im Excel je Registration Role:\n%s", df.to_string(index=False)
+    )
+    for row in df[:-1].itertuples(index=False):
+        if row.Remaining < 0:
+            ctx.logger.warning(
+                "%s: %d Personen mehr als Allocation (%d)",
+                row[0],
+                -row.Remaining,
+                row.Allocation,
+            )
+
+
 def write_group_files(
     ctx: wsjrdp2027.WsjRdpContext, people: list[Person], label: str
 ) -> int:
@@ -1498,6 +1647,19 @@ def main() -> None:
                 ctx.logger.warning("Nur Personen mit den IDs %s werden exportiert", ids)
             rows = load_people(conn, ids=ids, limit=args.limit)
             groups = load_groups(conn)
+            if not has_registration_number_column(conn):
+                ctx.logger.warning(
+                    "Spalte people.%s fehlt, es wird niemand als bereits "
+                    "registriert übersprungen",
+                    REGISTRATION_NUMBER_COLUMN,
+                )
+            used_by_role = count_already_registered(conn)
+            if n := sum(used_by_role.values()):
+                ctx.logger.info(
+                    "%d Personen mit %s werden nicht erneut exportiert",
+                    n,
+                    REGISTRATION_NUMBER_COLUMN,
+                )
             if n := count_confirmed_without_role(conn):
                 ctx.logger.warning(
                     "%d bestätigte Personen ohne wsj_role werden nicht exportiert", n
@@ -1511,6 +1673,13 @@ def main() -> None:
         warnings: list[dict[str, Any]] = []
         people = [Person(row, warnings) for row in rows]
         ctx.logger.info("Loaded %d people", len(people))
+        if derived := [p for p in people if p["wsj_role_derived"]]:
+            ctx.logger.info(
+                "%d Personen ohne gespeicherte wsj_role, Rolle aus der primären "
+                "Gruppe abgeleitet: %s",
+                len(derived),
+                [p.id for p in derived],
+            )
         for person in people:
             warn_missing_confirmations(person)
 
@@ -1547,6 +1716,8 @@ def main() -> None:
                 warnings_dataframe(ctx, warnings, group_by_id), warnings_path
             )
             ctx.logger.warning("%d Warnungen, siehe %s", len(warnings), warnings_path)
+
+        log_allocation_summary(ctx, allocation_summary(people, used_by_role))
 
 
 if __name__ == "__main__":
