@@ -36,7 +36,8 @@ Grundlage: fachliche Notizen aus [bulk-upload-fields.html](bulk-upload-fields.ht
 
 | Kriterium | Regel |
 |---|---|
-| Rolle | `people.wsj_role` ∈ `YP`, `UL`, `IST`, `CMT`. JPT und EXT werden nie exportiert. Bei `wsj_role = NULL` die Rolle aus `payment_role` ableiten (wie `effective_wsj_role`) ❓ |
+| Bereits registriert | Personen mit gefülltem `people.wsj_registration_number` werden nicht erneut exportiert. Fehlt die Spalte, wird niemand übersprungen (Warnung im Log). |
+| Rolle | `people.wsj_role` ∈ `YP`, `UL`, `IST`, `CMT`, `BMT` (BMT wird als `IST` hochgeladen). JPT und EXT werden nie exportiert. Bei `wsj_role = NULL` gilt: in Gruppe BMT (`primary_group_id = 45`) immer `IST`, sonst wird die Rolle wie in Hitobito (`default_wsj_role`) aus den aktiven Rollen in der primären Gruppe abgeleitet (z. B. `Group::Ist::Member` → `IST`). |
 | Status | nur `people.status = 'confirmed'` |
 
 ## Konstanten
@@ -485,7 +486,7 @@ Mehrere Werte werden in der Reihenfolge des Arrays übersetzt und mit `; ` verbu
 | Notfallkontakt Nachname | DQ | Wert für das Pflichtfeld |
 | Native Language | AF | Ist `German` richtig? |
 | Anreise / Abreise | DD, DG, DJ, DM | Felder in hitobito |
-| `wsj_role = NULL` | A | Rolle aus `payment_role` ableiten oder Person nicht exportieren? |
+| `wsj_role = NULL` | A | ✅ Rolle aus den Rollen in der primären Gruppe ableiten (wie Hitobito `default_wsj_role`) |
 | Head of Contingent | A | Welcher Tag (`HoC`?) |
 | Travel Doc Other | BX | Text bei `other_travel_document` |
 
