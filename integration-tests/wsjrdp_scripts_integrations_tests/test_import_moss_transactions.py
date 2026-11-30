@@ -714,11 +714,14 @@ def _invoice_rows(lines, *, swapped: bool = False) -> list[dict]:
     ]
 
 
-def _invoice_balance_rows(lines, *, swapped: bool, with_account: bool) -> list[dict]:
+def _invoice_balance_rows(
+    lines, *, swapped: bool, with_account: bool, with_text: bool = False
+) -> list[dict]:
     """The balance export: one row per invoice line, carrying what was paid for
     it and -- where the profile names it -- that line's expense account with
-    its NAME. ``swapped`` lists the rows in the other order while the invoice
-    export keeps its own: the reordering one profile does to one export only."""
+    its NAME and, with ``with_text``, the line's text as its Note. ``swapped``
+    lists the rows in the other order while the invoice export keeps its own:
+    the reordering one profile does to one export only."""
     ordered = list(reversed(lines)) if swapped else list(lines)
     return [
         {
@@ -730,6 +733,7 @@ def _invoice_balance_rows(lines, *, swapped: bool, with_account: bool) -> list[d
             "Category": (
                 ACCOUNT_NAMES[line["Expense Account - Number"]] if with_account else ""
             ),
+            "Note": line["Booking Text"] if with_text else "",
         }
         for line in ordered
     ]
@@ -749,6 +753,7 @@ def write_exports(
     swap_invoice_balance_rows: bool = False,
     invoice_lines: tuple[dict, ...] = INVOICE_LINES,
     balance_names_the_account: bool = True,
+    balance_repeats_the_line_text: bool = False,
     top_up_amount: str = TOP_UP_AMOUNT,
 ) -> list[str]:
     """The four Moss exports of ONE id profile, as file paths in the order the
@@ -782,9 +787,10 @@ def write_exports(
     nothing at all.
 
     ``invoice_lines`` is what the invoice consists of (one of the INVOICE_LINES*
-    above) and ``balance_names_the_account`` whether its balance rows name the
-    expense account. ``top_up_amount`` is what the wallet was funded with -- the
-    only content a top-up's single booking has.
+    above), ``balance_names_the_account`` whether its balance rows name the
+    expense account and ``balance_repeats_the_line_text`` whether they repeat
+    the line's text as their Note. ``top_up_amount`` is what the wallet was
+    funded with -- the only content a top-up's single booking has.
     """
     directory.mkdir(parents=True, exist_ok=True)
     payout = reimbursement_payout or wallet_uuid(profile, "reimbursement-payout")
@@ -804,6 +810,7 @@ def write_exports(
             invoice_lines,
             swapped=swap_invoice_lines != swap_invoice_balance_rows,
             with_account=balance_names_the_account,
+            with_text=balance_repeats_the_line_text,
         ),
         top_up_amount=top_up_amount,
     )
@@ -2398,11 +2405,38 @@ class Test_import_moss_transactions_invoice_pairing:
         assert invoice_bookings(rw_conn) == stored
         assert counts(rw_conn) == (L1_ROWS, L2_ROWS, L3_ROWS)
 
+    def test_lines_repeating_account_and_amount_are_paired_by_their_text(
+        self, rw_conn, ctx, tmp_path, caplog
+    ):
+        """Two lines on one account with the same amount, told apart only by
+        their cost center and text. Balance rows repeating the line text as
+        their Note are paired by it, in whatever order they arrive."""
+        crossed = write_exports(
+            tmp_path / "P1-text",
+            "P1",
+            invoice_lines=INVOICE_LINES_AMBIGUOUS,
+            balance_repeats_the_line_text=True,
+            swap_invoice_balance_rows=True,
+        )
+        caplog.clear()
+        with caplog.at_level(logging.INFO, logger=IMPORTER_LOGGER):
+            run_import(rw_conn, ctx, crossed, now=NOW)
+
+        assert pairing_lines(caplog) == [
+            paired_in_another_order("expense account and text")
+        ]
+        assert invoice_bookings(rw_conn) == expected_invoice_bookings(
+            INVOICE_LINES_AMBIGUOUS
+        )
+        again = run_import(rw_conn, ctx, crossed, now=LATER)
+        assert [plan_counts(plan) for plan in again] == [(0, 0), (0, 0), (0, 0)]
+
     def test_an_undecidable_invoice_keeps_the_export_order(
         self, rw_conn, ctx, tmp_path, caplog
     ):
-        """Two lines sharing their expense account AND their amount: which
-        balance row belongs to which line is undecidable on every step, the
+        """Two lines sharing their expense account AND their amount, and balance
+        rows without their text: which balance row belongs to which line is
+        undecidable on every step, the
         stored bookings included -- their amounts are equal as well. The export
         order stands, which is what the warning is for, and the run stays
         idempotent."""
