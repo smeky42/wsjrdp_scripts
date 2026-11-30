@@ -75,13 +75,17 @@ that is unique on BOTH sides and for the two multisets to be equal:
      line's `Amount in Home Currency`; the balance row's `Amount` is
      fee-adjusted on a foreign-currency payment and is only the fallback where
      the export carries no home amount.
-  2. the expense account alone.
-  3. the STORED bookings of an already imported invoice: a line is the stored
+  2. (expense account, text) -- the balance row's `Note` against the line's
+     `Booking Text`, for lines on one account that repeat an amount.
+  3. the expense account alone.
+  4. the STORED bookings of an already imported invoice: a line is the stored
      booking with its (account, cost center) -- the cost center being exactly
      what the balance export lacks -- and a balance row is the stored booking
      with its amount. This one needs the database and therefore runs as a
      second pass, once the stored state is readable.
-  4. the export order, as the last resort, with a warning naming the invoice.
+  5. the export order, as the last resort, with a warning naming the invoice.
+A content step decides before the stored bookings, so an invoice stored under a
+wrong pairing is corrected by the next import.
 
 WHAT IS NEVER OVERWRITTEN
 -------------------------
@@ -1668,6 +1672,7 @@ def _reimbursement_levels(ref, balance_rows, detail, expenses, bookings):
 #: What decided an invoice's pairing, in the order the steps are tried. The
 #: position in the file is the shared last resort, _PAIR_BY_POSITION.
 _PAIR_BY_ACCOUNT_AND_AMOUNT = "expense account and amount"
+_PAIR_BY_ACCOUNT_AND_TEXT = "expense account and text"
 _PAIR_BY_ACCOUNT = "expense account"
 _PAIR_BY_STORED = "the stored bookings"
 
@@ -1795,13 +1800,35 @@ def _pairing_via_stored(balance_rows, lines, stored) -> list[int] | None:
     return [balance_of_stored[stored_index] for stored_index in for_line]
 
 
+def _pairing_by_account_and_text(balance_rows, lines) -> list[int] | None:
+    """[balance position of each line] by (expense account, text); None as
+    soon as one row has no text, because a missing text tells no row apart.
+
+    >>> lines = [{"Expense Account - Number": "61000", "Booking Text": "One"},
+    ...          {"Expense Account - Number": "61000", "Booking Text": "Two"}]
+    >>> _pairing_by_account_and_text([{"Account Number": "61000"}] * 2,
+    ...                              lines) is None
+    True
+    """
+    balance_keys = [
+        (_text(row, "Account Number"), _text(row, "Note")) for row in balance_rows
+    ]
+    line_keys = [
+        (_text(row, "Expense Account - Number"), _text(row, "Booking Text"))
+        for row in lines
+    ]
+    if any(text is None for _, text in (*balance_keys, *line_keys)):
+        return None
+    return _unique_pairing(balance_keys, line_keys)
+
+
 def _pair_invoice_rows(balance_rows, lines, stored=()):
     """(the balance row of each line, what decided it) for ONE invoice.
 
     A returned row is None only where there is no balance row at that position
     at all -- the detail gate has already established that the two sides have
     the same count. `stored` are the invoice's stored bookings, empty wherever
-    the database is not open yet: only the third step uses them.
+    the database is not open yet: only the stored-bookings step uses them.
 
     >>> balance = [{"Account Number": "61000", "Home Amount": "-5.00"},
     ...            {"Account Number": "62000", "Home Amount": "-6.00"}]
@@ -1821,6 +1848,21 @@ def _pair_invoice_rows(balance_rows, lines, stored=()):
     'expense account'
     >>> _pair_invoice_rows(balance, [{"Expense Account - Number": "61000"}] * 2)[1]
     'the export order'
+
+    Lines on one account that repeat an amount are told apart by their text,
+    which the balance row repeats as its `Note`:
+
+    >>> repeated = [{"Account Number": "61000", "Home Amount": "-5.00",
+    ...              "Note": "Line two"},
+    ...             {"Account Number": "61000", "Home Amount": "-5.00",
+    ...              "Note": "Line one"}]
+    >>> rows, step = _pair_invoice_rows(repeated, [
+    ...     {"Expense Account - Number": "61000", "Booking Text": "Line one",
+    ...      "Amount in Home Currency": "5.00"},
+    ...     {"Expense Account - Number": "61000", "Booking Text": "Line two",
+    ...      "Amount in Home Currency": "5.00"}])
+    >>> [row["Note"] for row in rows], step
+    (['Line one', 'Line two'], 'expense account and text')
     """
     steps = (
         (
@@ -1841,6 +1883,7 @@ def _pair_invoice_rows(balance_rows, lines, stored=()):
                 ],
             ),
         ),
+        (_PAIR_BY_ACCOUNT_AND_TEXT, _pairing_by_account_and_text(balance_rows, lines)),
         (
             _PAIR_BY_ACCOUNT,
             _unique_pairing(
@@ -1916,8 +1959,7 @@ def _invoice_levels(ref, balance_rows, detail, expenses, bookings):
             "signed_expense_transaction_amount": _sum(balance_rows, "Original Amount"),
         }
     )
-    # Without the database only the first two steps can decide; the third one
-    # runs in the second pass, on the records this loop builds.
+    # The stored-bookings step runs in the second pass, on these records.
     paired, step = _pair_invoice_rows(balance_rows, detail)
     built: list[dict] = []
     for balance, line in zip(paired, detail):
@@ -2518,9 +2560,9 @@ def _apply_resolution(
 
 
 # ====================================== invoice pairing, the second pass
-# The third pairing step and the consistency check both need the stored
-# bookings of the invoice, so both run here: after the identities are resolved
-# and before anything is planned, on a read-only connection.
+# The stored-bookings pairing step and the consistency check both need the
+# stored bookings of the invoice, so both run here: after the identities are
+# resolved and before anything is planned, on a read-only connection.
 
 
 def _stored_invoice_bookings(connection, expense_uuids) -> dict[str, list[dict]]:
@@ -2554,8 +2596,8 @@ def _stored_invoice_bookings(connection, expense_uuids) -> dict[str, list[dict]]
 
 
 def _repair_invoice_pairing(invoice: _InvoicePairing, stored: list[dict]) -> None:
-    """The third step, on an invoice the export order alone would have to
-    decide. A pairing that comes out of it replaces the amounts and the
+    """The stored-bookings step, on an invoice the export order alone would
+    have to decide. A pairing that comes out of it replaces the amounts and the
     per-row values on the booking records already built; where and what the
     line itself says is untouched, and so is the transaction's total -- the
     same balance rows are only distributed differently."""
