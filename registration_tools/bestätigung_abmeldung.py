@@ -4,10 +4,11 @@
 The ticket and the day the deregistration takes effect come from Hitobito
 (``deregistration.json``, API key of purpose ``deregistration``); once the mail
 went out the script reports it (``confirmation_sent.json``), which leaves a log
-entry and moves the deregistration on to ``confirmation_sent``. The status
-``deregistered``, the person note and the group move it writes itself, as
-before. If the report fails, it is kept next to the EML; ``--report-sent FILE``
-sends it again.
+entry, moves the deregistration on to ``confirmation_sent`` and blocks the
+person's login. In production that report needs its own yes, asked after the
+mail went out. The status ``deregistered``, the person note and the group move
+it writes itself, as before. If the report fails or is declined,
+it is kept next to the EML; ``--report-sent FILE`` sends it again.
 """
 
 from __future__ import annotations
@@ -25,6 +26,9 @@ SELFDIR = _pathlib.Path(__file__).parent.resolve()
 _SELF_NAME = _pathlib.Path(__file__).stem
 _SCRIPT = f"registration_tools/{_SELF_NAME}.py"
 _API_PURPOSE = "deregistration"
+# The production approval of the API client's writes.
+_API_CATEGORY = f"hitobito_api_{_API_PURPOSE}"
+_REPORT_PROMPT = "PRODUCTION: report the sent confirmation to Hitobito and block the login of {label}?"
 
 
 _LOGGER = logging.getLogger()
@@ -202,17 +206,66 @@ def _contract_change_line(mailing: wsjrdp2027.PreparedBatch) -> str:
     )
 
 
-def report_sent(
-    client, person_id: int, report: dict, *, report_path: _pathlib.Path
+def warn_login_block(
+    ctx: wsjrdp2027.WsjRdpContext, label: str, deregistration: dict
 ) -> None:
-    """Report the confirmation; keep the report in *report_path* if that fails."""
-    wsjrdp2027.deregistration_mails.send_report(
+    """Say up front that the run blocks the login, and in production which
+    question does it."""
+    if blocked_at := deregistration.get("login_blocked_at"):
+        _LOGGER.info("%s: login blocked already (%s)", label, blocked_at)
+    elif ctx.dry_run or ctx.parsed_args.skip_email:
+        _LOGGER.info("%s: no mail goes out, so the login is not blocked", label)
+    elif ctx.is_production:
+        _LOGGER.warning(
+            "%s: the login is blocked once you answer yes to %r, asked after the mail went out",
+            label,
+            _REPORT_PROMPT.format(label=label),
+        )
+    else:
+        _LOGGER.warning(
+            "%s: reporting the confirmation blocks the login in %s",
+            label,
+            ctx.config.hitobito_url,
+        )
+
+
+def report_sent(
+    ctx: wsjrdp2027.WsjRdpContext,
+    client,
+    person_id: int,
+    report: dict,
+    *,
+    report_path: _pathlib.Path,
+    label: str,
+) -> None:
+    """Report the confirmation, in production only after a yes to
+    _REPORT_PROMPT; keep the report in *report_path* if it is declined or
+    fails."""
+    if ctx.is_production and not ctx.dry_run:
+        if not ctx.console_confirm(_REPORT_PROMPT.format(label=label), default=False):
+            report_path.write_text(json.dumps(report, indent=2, ensure_ascii=False))
+            _LOGGER.warning(
+                "Not reported, login not blocked. Report kept in %s -- "
+                "send it with: --report-sent %s %s",
+                report_path,
+                report_path,
+                person_id,
+            )
+            raise SystemExit(0)
+        ctx.approve_action_for_prod(_API_CATEGORY, action=None)
+    result = wsjrdp2027.deregistration_mails.send_report(
         lambda r: client.report_deregistration_confirmation_sent(person_id, r),
         report,
         report_path=report_path,
         person_id=person_id,
         mailing_key="confirmation_mailing",
     )
+    if result is None:
+        return
+    if blocked_at := (result.get("deregistration") or {}).get("login_blocked_at"):
+        _LOGGER.info("%s: login blocked (%s)", label, blocked_at)
+    else:
+        _LOGGER.warning("%s: Hitobito does not report the login as blocked", label)
 
 
 def main(argv=None):
@@ -226,10 +279,12 @@ def main(argv=None):
 
         if report_file := ctx.parsed_args.report_sent:
             report_sent(
+                ctx,
                 client,
                 person_id,
                 json.loads(report_file.read_text()),
                 report_path=report_file,
+                label=str(person_id),
             )
             return 0
 
@@ -249,6 +304,7 @@ def main(argv=None):
             deregistration["kind"],
             deregistration.get("deregistration_effective_date") or "-",
         )
+        warn_login_block(ctx, person.id_and_name, deregistration)
         if reasons := _rerun_reasons(person):
             for reason in reasons:
                 _LOGGER.warning("%s: %s", person.id_and_name, reason)
@@ -340,10 +396,12 @@ def main(argv=None):
         )
         out_base = ctx.make_out_path(batch_config.name)
         report_sent(
+            ctx,
             client,
             person_id,
             report,
             report_path=out_base.with_name(out_base.name + ".confirmation_sent.json"),
+            label=person.id_and_name,
         )
         return 0
 

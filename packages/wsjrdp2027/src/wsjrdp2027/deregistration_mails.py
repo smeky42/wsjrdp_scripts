@@ -96,11 +96,11 @@ def send_report(
     report_path: _pathlib.Path,
     person_id: int,
     mailing_key: str,
-) -> None:
-    """Send *report* through *report_cb* (a ``HitobitoClient`` method); if
-    that fails the mail is out already, so the report is kept in
-    *report_path* to be sent again (``--report-sent``) and the script ends
-    with status 1."""
+) -> dict | None:
+    """Send *report* through *report_cb* (a ``HitobitoClient`` method) and
+    answer Hitobito's answer, ``None`` in a dry run; if that fails the mail
+    is out already, so the report is kept in *report_path* to be sent again
+    (``--report-sent``) and the script ends with status 1."""
     try:
         result = report_cb(report)
     except Exception as exc:
@@ -116,7 +116,7 @@ def send_report(
         raise SystemExit(1) from exc
     if result is None:
         _LOGGER.info("[dry-run] Report of the mail not sent to Hitobito")
-        return
+        return None
     mailing = result.get(mailing_key) or {}
     _LOGGER.info(
         "Hitobito %s the mail: log entry %s%s",
@@ -124,3 +124,4 @@ def send_report(
         mailing.get("log_version_id"),
         f", person note {mailing['note_id']}" if mailing.get("note_id") else "",
     )
+    return result
