@@ -1,4 +1,8 @@
+#!/usr/bin/env -S uv run
+# install uv run playwright install chromium to set up the environment
+# then run this script with: uv run wsjrdp_scripts/registration_poland_tools/data_extractor/main.py
 import json
+import os
 import time
 from pathlib import Path
 
@@ -6,7 +10,11 @@ import yaml
 from playwright.sync_api import Playwright, sync_playwright
 
 
-with open("config-dev.yml", "r") as yamlfile:
+# Like the wsjrdp2027 context: honor WSJRDP_SCRIPTS_CONFIG when set, else
+# default to the production config.
+CONFIG_FILE = os.environ.get("WSJRDP_SCRIPTS_CONFIG", "config-prod.yml")
+
+with open(CONFIG_FILE, "r") as yamlfile:
     config = yaml.load(yamlfile, Loader=yaml.FullLoader)
 
 BASE_DIR = Path(__file__).resolve().parent
