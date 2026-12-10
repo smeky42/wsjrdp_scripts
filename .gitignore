@@ -31,3 +31,7 @@ qr_code/*/*.png
 
 # Local, non-public copies of docs with real booking data (names, sums, IBANs)
 *_local.md
+
+__pycache__/
+.venv
+registration_poland_tools/data_extractor/data/*.json

@@ -46,3 +46,7 @@ helpdesk_fin_request_type_id: 33
 
 datev_beraternummer: ""
 datev_mandantennummer: ""
+
+polen_url: ""
+polen_user: ""
+polen_pw: ""
