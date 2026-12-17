@@ -1,0 +1,30 @@
+# Aufruf an alle aktiv angemeldeten IST (inkl. Warteliste, ohne BMT) für das Mini-Foodhouse.
+#
+# Run with:
+# uv run tools/mailing_from_yml.py mailings/2026-12-17__IST-Upload-Info.yml
+# WSJRDP_SCRIPTS_CONFIG=config-prod.yml uv run tools/mailing_from_yml.py mailings/2026-12-17__IST-Upload-Info.yml
+updates:
+  add_tags: 'Upload-Mailing'
+query:
+  where:
+    role: [IST, CMT]
+    wsjrdp_registration_number: true
+    exclude_tag: 'Upload-Mailing'
+email_subject: Welcome to Jamboree! Deine Daten wurden an den Jamboree Veranstalter weitergegeben (id {{ row.id }})
+email_reply_to: ist@worldscoutjamboree.de
+summary: "{{ row.id }} {{ row.short_full_name }}; role: {{ row.payment_role }}; status: {{ row.status }}; group: {{ row.primary_group_id }}; To: {{ msg.to }}; Cc: {{ msg.cc }}"
+signature: "{{ EMAIL_SIGNATURE_HOC }}"
+content: |
+  Hallo {{ row.greeting_name }},
+
+  ich habe heute deine Daten an den Jamboree Veranstalter weitergegeben. In ein paar Tagen solltest du Post von dort bekommen.
+
+  Die Mail vom Veranstalter hat den Betreff "WSJ2027 // Welcome to Jamboree!". Darin steht, dass das Jamboree Rosterfy als Volunteer-Management-Plattform nutzt und für dich dort ein Account angelegt wurde.
+
+  Bitte folge dem Link in dieser Mail und schließe die Registrierung ab. Erst dann ist dein Rosterfy-Account aktiv und du kannst dir deinen IST-Job auswählen und die Schulungen erledigen, die du fürs Jamboree brauchst.
+
+  Gut Pfad!
+
+  Peter
+
+  {{ EMAIL_SIGNATURE_HOC }}
