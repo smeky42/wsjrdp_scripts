@@ -173,33 +173,66 @@ def __update_hitobito(data) -> None:
         _LOGGER.info("Updated %d people in Hitobito", len(values))
 
 def __get_all(api_request_context):
-    response = api_request_context.post(
-        f"{BASE_URL}/Registration/Team/GetAll",
-        headers={
-            **HEADERS,
-            "Content-Type": "application/x-www-form-urlencoded; charset=UTF-8"
-        },
-        form={
-            "sort": "",
-            "page": "1",
-            "pageSize": "25",
-            "group": "",
-            "filter": "",
-            "idNumber": "",
-            "roleId": "",
-            "maskedRegistrationStatusId": "",
-            "familyName": "",
-            "organisationName": "",
-            "photoStatus": "",
-            "passCollectedStatus": "",
-            "passStatusId": "",
-            "showonlyavailableforCollectType": "False",
-            "lastRegistrationRoleIdentifier": "",
-        },
-    )
+    page_size = 25
+    page = 1
+    records = []
+    seen_ids = set()
+    total = None
 
-    result = response.json()
-    return result.get("Data", [])
+    while True:
+        response = api_request_context.post(
+            f"{BASE_URL}/Registration/Team/GetAll",
+            headers={
+                **HEADERS,
+                "Content-Type": "application/x-www-form-urlencoded; charset=UTF-8"
+            },
+            form={
+                "sort": "",
+                "page": str(page),
+                "pageSize": str(page_size),
+                "group": "",
+                "filter": "",
+                "idNumber": "",
+                "roleId": "",
+                "maskedRegistrationStatusId": "",
+                "familyName": "",
+                "organisationName": "",
+                "photoStatus": "",
+                "passCollectedStatus": "",
+                "passStatusId": "",
+                "showonlyavailableforCollectType": "False",
+                "lastRegistrationRoleIdentifier": "",
+            },
+        )
+
+        result = response.json()
+        data = result.get("Data") or []
+        if total is None:
+            total = result.get("Total")
+
+        if not data:
+            break
+
+        for record in data:
+            reg_id = record.get("RegistrationId")
+            if reg_id is not None:
+                if reg_id in seen_ids:
+                    continue
+                seen_ids.add(reg_id)
+            records.append(record)
+
+        if total is not None and len(records) >= total:
+            break
+
+        page += 1
+
+    _LOGGER.info(
+        "Fetched %d records across %d page(s) (Total=%s)",
+        len(records),
+        page,
+        total,
+    )
+    return records
 
 
 def __login(page):
