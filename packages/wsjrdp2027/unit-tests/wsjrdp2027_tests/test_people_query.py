@@ -91,6 +91,27 @@ class Test_PeopleWhere__as_where_condition:
         assert where.as_where_condition() == expected
         assert PeopleWhere.from_dict(where.to_dict()).as_where_condition() == expected
 
+    @pytest.mark.parametrize(
+        "wsjrdp_registration_number,expected",
+        [
+            (
+                True,
+                "NULLIF(btrim(people.wsj_registration_number::text), '') IS NOT NULL",
+            ),
+            (
+                False,
+                "NOT (NULLIF(btrim(people.wsj_registration_number::text), '') IS NOT NULL)",
+            ),
+            (None, ""),
+        ],
+    )
+    def test_wsjrdp_registration_number(
+        self, wsjrdp_registration_number, expected
+    ):
+        where = PeopleWhere(wsjrdp_registration_number=wsjrdp_registration_number)
+        assert where.as_where_condition() == expected
+        assert PeopleWhere.from_dict(where.to_dict()).as_where_condition() == expected
+
     def test_status(self):
         where_str = PeopleWhere(status="confirmed").as_where_condition()
         assert where_str == "people.status = 'confirmed'"

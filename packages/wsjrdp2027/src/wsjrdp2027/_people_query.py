@@ -208,6 +208,7 @@ class PeopleWhere:
     early_payer: bool | None = None
     foto_permission: bool | None = None
     jamboree_data_confirmed: bool | None = None
+    wsjrdp_registration_number: bool | None = None
     max_print_at: _datetime.date | None = None
     unit_code: _collections_abc.Sequence[str | _types.NullOrNotType] | None = None
     exclude_unit_code: _collections_abc.Sequence[str | _types.NullOrNotType] | None = (
@@ -252,6 +253,7 @@ class PeopleWhere:
         early_payer: bool | None = None,
         foto_permission: bool | None = None,
         jamboree_data_confirmed: bool | None = None,
+        wsjrdp_registration_number: bool | None = None,
         max_print_at: _datetime.date | str | None = None,
         unit_code: _StrOrNullIterable | None = None,
         exclude_unit_code: _StrOrNullIterable | None = None,
@@ -318,6 +320,8 @@ class PeopleWhere:
             self.foto_permission = foto_permission
         if jamboree_data_confirmed is not None:
             self.jamboree_data_confirmed = jamboree_data_confirmed
+        if wsjrdp_registration_number is not None:
+            self.wsjrdp_registration_number = wsjrdp_registration_number
         if max_print_at is not None:
             self.max_print_at = _util.to_date(max_print_at)
         self.unit_code = _to_str_or_null_list(unit_code)
@@ -469,6 +473,7 @@ class PeopleWhere:
             "early_payer": self.early_payer,
             "foto_permission": self.foto_permission,
             "jamboree_data_confirmed": self.jamboree_data_confirmed,
+            "wsjrdp_registration_number": self.wsjrdp_registration_number,
             "max_print_at": iso_or_none(self.max_print_at),
             "not": recursive_to_dict(self.not_),
             "or": recursive_to_dict(self.or_),
@@ -538,6 +543,7 @@ class PeopleWhere:
                 self.jamboree_data_confirmed,
                 people_table=people_table,
             ),
+            self.__registration_number_where(people_table=people_table),
         )
         if self.max_print_at is not None:
             where = combine_where(
@@ -641,6 +647,15 @@ class PeopleWhere:
             return None
         else:
             return f"{expr} = TRUE" if val else f"COALESCE({expr}, FALSE) = FALSE"
+
+    def __registration_number_where(
+        self, *, people_table: str = "people"
+    ) -> str | None:
+        val = self.wsjrdp_registration_number
+        if val is None:
+            return None
+        expr = f"NULLIF(btrim({people_table}.wsj_registration_number::text), '') IS NOT NULL"
+        return expr if val else f"NOT ({expr})"
 
     def __primary_group_where(
         self,
