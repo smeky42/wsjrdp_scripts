@@ -63,7 +63,7 @@ PATROL_ID_PREFIX = "DEU"
 PATROL_LETTERS = ("A", "B", "C", "D")
 CONTINGENT_NSO = "Germany - Ring deutscher Pfadfinder*innenverbände"
 NATIVE_LANGUAGE = "German"
-CONTINGENT_PHONE = ""
+CONTINGENT_PHONE = "+4915792365171"
 
 RDP_ADDRESS_1 = "c/o Ring deutscher Pfadfinder*innenverbände e.V. (rdp)"
 RDP_ADDRESS_2 = "Chausseestraße 128/129"
@@ -89,6 +89,8 @@ CONFIRMATIONS = {
 # "Pre-selected IST for Contingent Pavilions" / "... for Food Houses".
 PREALLOCATED_IST_TAG = "Preallocated-IST"
 FOODHOUSE_TEAM_TAG = "Foodhouse-Team"
+# CMT people with this tag are uploaded as "Head of Contingent".
+HOC_TAG = "HoC"
 
 # ---------------------------------------------------------------------------
 # Value lists (DB -> template)
@@ -304,6 +306,9 @@ TRAVEL_TYPES = {
     for name in ("Bicycle", "Bus", "Car", "Coach", "Ferry", "Flight", "Train")
 }
 
+# Placeholder for mandatory fields that are empty (adults only), reported as warning.
+MISSING_PLACEHOLDER = "no info provided"
+
 # Cells whose value may hold several dropdown values joined by MULTI_VALUE_SEP.
 MULTI_VALUE_SEP = "; "
 MULTI_VALUE_CELLS = {
@@ -328,6 +333,12 @@ class Person:
     def role(self) -> str:
         role = self.row["wsj_role"]
         return "IST" if role == BMT_ROLE else role
+
+    @property
+    def sub_category(self) -> str:
+        if self.role == "CMT" and has_tag(self, HOC_TAG):
+            return "Head of Contingent"
+        return SUB_CATEGORY[self.role]
 
     def __getitem__(self, key: str) -> Any:
         return self.row.get(key)
@@ -504,6 +515,24 @@ def jd_country(key: str, cell_name: str) -> Callable[[Person], str | None]:
     )
 
 
+def required_adult(
+    value: Callable[[Person], Any], cell_name: str
+) -> Callable[[Person], Any]:
+    """Mandatory for adults: empty value -> warning and MISSING_PLACEHOLDER."""
+
+    def wrapped(p: Person) -> Any:
+        result = value(p)
+        if result is None and p.role in ADULTS:
+            p.warn(
+                cell_name,
+                f"Pflichtfeld nicht ausgefüllt, Platzhalter {MISSING_PLACEHOLDER!r} eingetragen",
+            )
+            return MISSING_PLACEHOLDER
+        return result
+
+    return wrapped
+
+
 def jd_nationality(key: str, cell_name: str) -> Callable[[Person], str | None]:
     return lambda p: translate(
         p, cell_name, p.jd(key), NATIONALITY_LIST, GERMAN_NATIONALITY_TO_ISO
@@ -673,7 +702,7 @@ def visa_family_member(p: Person) -> str | None:
 
 FIELDS: list[Field] = [
     # General
-    Field("Sub Category", lambda p: SUB_CATEGORY[p.role], ALL),
+    Field("Sub Category", lambda p: p.sub_category, ALL),
     Field("Please agree to the GDPR agreement", jd_yes_no("gdpr_agreement"), ALL),
     Field("Contingent Country Name", CONTINGENT_COUNTRY, ALL),
     Field("Contingent NSO Name", CONTINGENT_NSO, ALL),
@@ -683,16 +712,38 @@ FIELDS: list[Field] = [
     Field("Last Name", column("last_name"), ALL),
     Field("Surname at birth (former family name(s))", None, ALL),
     Field("Known as name", known_as_name, ALL),
-    Field("Mother's First Name", jd("mothers_first_name"), ADULTS),
-    Field("Father's First Name", jd("fathers_first_name"), ADULTS),
-    Field("Mother's surname at birth", jd("mothers_surname_at_birth"), ADULTS),
+    Field(
+        "Mother's First Name",
+        required_adult(jd("mothers_first_name"), "Mother's First Name"),
+        ADULTS,
+    ),
+    Field(
+        "Father's First Name",
+        required_adult(jd("fathers_first_name"), "Father's First Name"),
+        ADULTS,
+    ),
+    Field(
+        "Mother's surname at birth",
+        required_adult(jd("mothers_surname_at_birth"), "Mother's surname at birth"),
+        ADULTS,
+    ),
     Field(
         "Date of Birth (dd.mm.yyy) [dd/MM/yyyy]",
         lambda p: format_date(p["birthday"]),
         ALL,
     ),
-    Field("Place of Birth", jd("place_of_birth"), ADULTS),
-    Field("Country of birth", jd_country("country_of_birth", "Country of birth"), ALL),
+    Field(
+        "Place of Birth",
+        required_adult(jd("place_of_birth"), "Place of Birth"),
+        ADULTS,
+    ),
+    Field(
+        "Country of birth",
+        required_adult(
+            jd_country("country_of_birth", "Country of birth"), "Country of birth"
+        ),
+        ALL,
+    ),
     Field("Gender (please select)", gender, ALL),
     Field("Religion(s)", None, ALL),
     Field("Nationality", nationality, ALL),
@@ -834,7 +885,11 @@ FIELDS: list[Field] = [
         ALL,
     ),
     # Other
-    Field("Prior WSJ Experience", jd("prior_wsj_experience"), ADULTS),
+    Field(
+        "Prior WSJ Experience",
+        required_adult(jd("prior_wsj_experience"), "Prior WSJ Experience"),
+        ADULTS,
+    ),
     Field("T-Shirt Size WSJ", shirt_size, ADULTS),
     Field("Pre-selected IST for Contingent Pavilions", preselected_ist_pavilions, IST),
     Field("Pre-selected IST for Food Houses", preselected_ist_food_houses, IST),
@@ -1388,16 +1443,29 @@ def load_groups(conn: Any) -> list[dict[str, Any]]:
 
 
 def count_already_registered(conn: Any) -> dict[str, int]:
-    """Already registered people (registration number set) per role."""
+    """Already registered people (registration number set) per registration role."""
+    sub_category = sql.SQL("CASE {when} END").format(
+        when=sql.SQL(" ").join(
+            sql.SQL("WHEN p.effective_wsj_role = {} THEN {}").format(
+                sql.Literal(role), sql.Literal(name)
+            )
+            for role, name in {**SUB_CATEGORY, BMT_ROLE: SUB_CATEGORY["IST"]}.items()
+        )
+    )
     rows = wsjrdp2027.pg_select_dict_rows(
         conn,
         sql.SQL(
-            "{cte} SELECT replace(p.effective_wsj_role, {bmt}, 'IST') AS role, "
+            "{cte} SELECT CASE WHEN p.effective_wsj_role = 'CMT' AND EXISTS ("
+            "SELECT 1 FROM taggings g JOIN tags t ON t.id = g.tag_id "
+            "WHERE g.taggable_type = 'Person' AND g.taggable_id = p.id "
+            "AND t.name = {hoc_tag}) THEN {hoc} ELSE {sub_category} END AS role, "
             "count(*) AS n FROM confirmed p "
             "WHERE p.effective_wsj_role = ANY({roles}) AND {registered} GROUP BY 1"
         ).format(
             cte=confirmed_people_cte(),
-            bmt=sql.Literal(BMT_ROLE),
+            hoc_tag=sql.Literal(HOC_TAG),
+            hoc=sql.Literal("Head of Contingent"),
+            sub_category=sub_category,
             roles=sql.Literal([*EXPORTED_ROLES, BMT_ROLE]),
             registered=is_registered_sql(conn),
         ),
@@ -1525,7 +1593,11 @@ def write_file(
     for row_index, person in enumerate(people, start=FIRST_DATA_ROW):
         for field, column in columns:
             value = compute_value(field, person)
-            if value is not None and column in dropdowns:
+            if (
+                value is not None
+                and value != MISSING_PLACEHOLDER
+                and column in dropdowns
+            ):
                 allowed_value = dropdown_value(field, value, dropdowns[column])
                 if allowed_value is None:
                     person.warn(
@@ -1581,8 +1653,8 @@ def allocation_summary(
 ) -> pd.DataFrame:
     """Per registration role: Allocation, Invited (in the Excel files), Used
     (registration number set) and Remaining = Allocation - Used - Invited."""
-    invited = pd.Series([SUB_CATEGORY[p.role] for p in people]).value_counts()
-    used = {SUB_CATEGORY[role]: n for role, n in used_by_role.items()}
+    invited = pd.Series([p.sub_category for p in people]).value_counts()
+    used = used_by_role
     roles = list(ALLOCATION) + sorted(
         (set(invited.index) | set(used)) - set(ALLOCATION)
     )

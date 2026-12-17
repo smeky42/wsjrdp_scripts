@@ -17,6 +17,7 @@ Grundlage: fachliche Notizen aus [bulk-upload-fields.html](bulk-upload-fields.ht
 - `jd.<bool>`-Felder: angehakt = `true`, nicht angehakt = Schlüssel fehlt (→ als `false` behandeln).
 - **Pflicht**: `x` = Pflichtfeld laut Template/Notizen, `Visa` = nur Pflicht, wenn ein Visum benötigt wird.
 - **Rollen**: für wen das Feld befüllt wird. `alle` = YP, UL, IST, CMT. `Adult` = UL, IST, CMT.
+- **Pflichtfelder für Erwachsene**: Fehlt bei `Prior WSJ Experience`, `Country of birth`, `Mother's First Name`, `Father's First Name`, `Mother's surname at birth` oder `Place of Birth` der Wert (UL, CMT, IST), wird `-` eingetragen und eine Warnung in `bulk_upload__warnings.xlsx` erzeugt.
 
 ## Aufbau des Templates
 
@@ -325,7 +326,7 @@ Die Template-Werte stammen aus den versteckten Dropdown-Blättern und müssen **
 | `UL` | `Adult Patrol Leaders` |
 | `IST` | `International Service Team` |
 | `CMT` | `Contingent Management Team` |
-| `CMT` + Tag `HoC` ❓ | `Head of Contingent` |
+| `CMT` + Tag `HoC` | `Head of Contingent` |
 | `JPT`, `EXT` | nicht exportieren |
 
 ### A.2 Gender
@@ -487,7 +488,6 @@ Mehrere Werte werden in der Reihenfolge des Arrays übersetzt und mit `; ` verbu
 | Native Language | AF | Ist `German` richtig? |
 | Anreise / Abreise | DD, DG, DJ, DM | Felder in hitobito |
 | `wsj_role = NULL` | A | ✅ Rolle aus den Rollen in der primären Gruppe ableiten (wie Hitobito `default_wsj_role`) |
-| Head of Contingent | A | Welcher Tag (`HoC`?) |
 | Travel Doc Other | BX | Text bei `other_travel_document` |
 
 ## Anhang C – Hinweise für das Export-Skript
