@@ -138,7 +138,7 @@ Alle: `true` → `I do feel comfortable` (Ausnahme **AZ**: `I feel comfortable`)
 | BD | Prior WSJ Experience | `jd.prior_wsj_experience` | Freitext | Adult | x | ✅ |
 | BE | T-Shirt Size WSJ | `shirt_size` | siehe [A.5 T-Shirt](#a5-t-shirt) | Adult | x | 🔁 |
 | BF | Pre-selected IST for Contingent Pavilions | Tag `Preallocated-IST` | Tag vorhanden → `Yes`, sonst `No` (auch BMT) | IST | | 🔁 |
-| BG | Pre-selected IST for Food Houses | Tag `Foodhouse-Team` | Tag vorhanden → `Yes`, sonst `No` (auch BMT) | IST | | 🔁 |
+| BG | Pre-selected IST for Food Houses | Tag `Mini-Foodhouse IST` | Tag vorhanden → `Yes`, sonst `No` (auch BMT) | IST | | 🔁 |
 | BH | Car registration number | `jd.vehicle_registration_number` | | Adult | | ✅ |
 
 ### Erziehungsberechtigte (nur YP)
@@ -466,7 +466,7 @@ Mehrere Werte werden in der Reihenfolge des Arrays übersetzt und mit `; ` verbu
 | 2 | Datumsformat | M, BZ, CA | Ist `yyyy/mm/dd` korrekt? (Kopfzeile und Beschreibung widersprechen sich.) | ja korrekt |
 | 3 | Patrol ID | E | Es gibt kein Feld. Woher kommt die Patrol ID (Dropdown für ULs)? | muss noch impleniert werden |
 | 4 | Begleitperson (AC) | AB–AE | Wie heißt der Tag, und wie ist die AC-Person der YP zugeordnet? | ist so selten, der fall, dass das händisch nachgetragen wird wenn es fünf ULs gibt |
-| 5 | Pre-selected IST | BF, BG | Über welche Gruppe oder welchen Tag werden Pavillon- und Food-House-IST erkannt? | Tag `Preallocated-IST` → Pavilions, Tag `Foodhouse-Team` → Food Houses; niemand hat beide (sonst Warnung). BMT bekommt `No`. |
+| 5 | Pre-selected IST | BF, BG | Über welche Gruppe oder welchen Tag werden Pavillon- und Food-House-IST erkannt? | Tag `Preallocated-IST` → Pavilions, Tag `Mini-Foodhouse IST` → Food Houses; niemand hat beide (sonst Warnung). BMT bekommt `No`. |
 | 6 | Konstanten | C, D, AF, BQ–BV, DP–EB | Welche Werte gelten für den CMT-Notfallkontakt (Name, E-Mail, Telefon)? Native Language `German`? | Name: Notfalltelefon, E-mail: notfallkontakt@worldscoutjamboree.de, Telefon: TODO  |
 | 7 | E-Mail | Z | Für YP nur bei Visum? Für IST und CMT die Jamboree-Adresse (`additional_info.wsjrdp_email`)? | immer ausfüllen mit der primary mail um später ein mapping zu haben  |
 | 8 | Telefon | AA, BO | Welches Label hat Vorrang? Müssen die Nummern in ein internationales Format gebracht werden? | kontante Telefonnummer: TODO  |

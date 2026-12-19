@@ -88,9 +88,12 @@ CONFIRMATIONS = {
 
 # "Pre-selected IST for Contingent Pavilions" / "... for Food Houses".
 PREALLOCATED_IST_TAG = "Preallocated-IST"
-FOODHOUSE_TEAM_TAG = "Foodhouse-Team"
+FOODHOUSE_TEAM_TAG = "Mini-Foodhouse IST"
 # CMT people with this tag are uploaded as "Head of Contingent".
 HOC_TAG = "HoC"
+# IST/BMT people with this tag (case-insensitive) are listed as "IST BMT Exp."
+# in the IST summary, but not counted in "IST Gesamt".
+BMT_EXPN_TAG = "BMT-Expn"
 
 # ---------------------------------------------------------------------------
 # Value lists (DB -> template)
@@ -110,6 +113,33 @@ ALLOCATION = {
     "Head of Contingent": 1,
     "International Service Team": 219,
     "Youth Participants": 1332,
+}
+
+# IST breakdown, in display order (each person in exactly one, first match wins:
+# BMT Exp., BMT, Prealloc HQ, Prealloc Foodhouse, Regular IST).
+IST_TOTAL = "IST Gesamt"
+IST_BMT = "IST BMT"
+IST_BMT_EXPN = "IST BMT Exp."
+IST_PREALLOC_HQ = "IST Prealloc HQ"
+IST_PREALLOC_FOODHOUSE = "IST Prealloc Foodhouse"
+IST_REGULAR = "Regular IST"
+IST_SUBGROUPS = (
+    IST_BMT,
+    IST_BMT_EXPN,
+    IST_PREALLOC_HQ,
+    IST_PREALLOC_FOODHOUSE,
+    IST_REGULAR,
+)
+# Not counted in IST_TOTAL.
+IST_SUBGROUPS_EXCLUDED_FROM_TOTAL = {IST_BMT_EXPN}
+# Places per IST subgroup (None = unknown, no Remaining shown).
+IST_ALLOCATION: dict[str, int | None] = {
+    IST_TOTAL: ALLOCATION["International Service Team"],
+    IST_BMT: None,
+    IST_BMT_EXPN: None,
+    IST_PREALLOC_HQ: None,
+    IST_PREALLOC_FOODHOUSE: None,
+    IST_REGULAR: None,
 }
 
 GENDER = {"w": "Female", "m": "Male", "d": "Other"}
@@ -592,6 +622,22 @@ def patrol_id(p: Person) -> str | None:
 
 def has_tag(p: Person, *tags: str) -> bool:
     return any(tag in (p["tags"] or []) for tag in tags)
+
+
+def ist_subgroup(
+    wsj_role: str | None, primary_group_id: int | None, tags: list[str] | None
+) -> str:
+    """IST subgroup of an IST/BMT person (see IST_SUBGROUPS)."""
+    tags = tags or []
+    if BMT_EXPN_TAG.lower() in {t.lower() for t in tags}:
+        return IST_BMT_EXPN
+    if wsj_role == BMT_ROLE or primary_group_id == BMT_GROUP_ID:
+        return IST_BMT
+    if PREALLOCATED_IST_TAG in tags:
+        return IST_PREALLOC_HQ
+    if FOODHOUSE_TEAM_TAG in tags:
+        return IST_PREALLOC_FOODHOUSE
+    return IST_REGULAR
 
 
 # BMT (primary group 45) is not pre-selected, only the tags count.
@@ -1473,6 +1519,38 @@ def count_already_registered(conn: Any) -> dict[str, int]:
     return {r["role"]: r["n"] for r in rows}
 
 
+def count_ist_subgroups(conn: Any) -> tuple[dict[str, int], dict[str, int]]:
+    """Confirmed IST/BMT people per IST subgroup, as (registered, not
+    registered). People tagged BMT_EXPN_TAG count regardless of their role
+    (they are usually JPT and thus not in the Excel files)."""
+    rows = wsjrdp2027.pg_select_dict_rows(
+        conn,
+        sql.SQL(
+            "{cte} SELECT p.effective_wsj_role AS wsj_role, p.primary_group_id, "
+            "{registered} AS registered, "
+            "ARRAY(SELECT t.name FROM taggings g JOIN tags t ON t.id = g.tag_id "
+            "WHERE g.taggable_type = 'Person' AND g.taggable_id = p.id) AS tags "
+            "FROM confirmed p "
+            "WHERE p.effective_wsj_role = ANY({roles}) OR EXISTS ("
+            "SELECT 1 FROM taggings g JOIN tags t ON t.id = g.tag_id "
+            "WHERE g.taggable_type = 'Person' AND g.taggable_id = p.id "
+            "AND lower(t.name) = lower({expn_tag}))"
+        ).format(
+            cte=confirmed_people_cte(),
+            roles=sql.Literal(["IST", BMT_ROLE]),
+            registered=is_registered_sql(conn),
+            expn_tag=sql.Literal(BMT_EXPN_TAG),
+        ),
+    )
+    registered: dict[str, int] = {}
+    not_registered: dict[str, int] = {}
+    for r in rows:
+        group = ist_subgroup(r["wsj_role"], r["primary_group_id"], r["tags"])
+        counts = registered if r["registered"] else not_registered
+        counts[group] = counts.get(group, 0) + 1
+    return registered, not_registered
+
+
 def count_confirmed_without_role(conn: Any) -> int:
     rows = wsjrdp2027.pg_select_dict_rows(
         conn,
@@ -1686,6 +1764,65 @@ def log_allocation_summary(ctx: wsjrdp2027.WsjRdpContext, df: pd.DataFrame) -> N
             )
 
 
+def ist_allocation_summary(
+    people: list[Person],
+    used_by_subgroup: dict[str, int],
+    not_registered_by_subgroup: dict[str, int],
+) -> pd.DataFrame:
+    """Like allocation_summary, but for the IST subgroups; IST_TOTAL excludes
+    IST_SUBGROUPS_EXCLUDED_FROM_TOTAL. Invited of IST_BMT_EXPN is taken from
+    the database (not registered), as these people are not in the Excel files."""
+    invited: dict[str, int] = {}
+    for p in people:
+        if p.role == "IST":
+            group = ist_subgroup(p["wsj_role"], p["primary_group_id"], p["tags"])
+            invited[group] = invited.get(group, 0) + 1
+    invited[IST_BMT_EXPN] = not_registered_by_subgroup.get(IST_BMT_EXPN, 0)
+    counted = [g for g in IST_SUBGROUPS if g not in IST_SUBGROUPS_EXCLUDED_FROM_TOTAL]
+    invited[IST_TOTAL] = sum(invited.get(g, 0) for g in counted)
+    used = {
+        **used_by_subgroup,
+        IST_TOTAL: sum(used_by_subgroup.get(g, 0) for g in counted),
+    }
+
+    rows = []
+    for group in (IST_TOTAL, *IST_SUBGROUPS):
+        allocation = IST_ALLOCATION.get(group)
+        n_invited = invited.get(group, 0)
+        n_used = used.get(group, 0)
+        rows.append(
+            {
+                "IST Group": group,
+                "Allocation": "" if allocation is None else allocation,
+                "Invited": n_invited,
+                "Used": n_used,
+                "Remaining": ""
+                if allocation is None
+                else allocation - n_used - n_invited,
+            }
+        )
+    return pd.DataFrame(rows)
+
+
+def log_ist_allocation_summary(ctx: wsjrdp2027.WsjRdpContext, df: pd.DataFrame) -> None:
+    ctx.logger.info(
+        "IST im Excel je Untergruppe (%s: bestätigte Personen mit Tag %r aus "
+        "der Datenbank, nicht im Excel und nicht in %s enthalten):\n%s",
+        IST_BMT_EXPN,
+        BMT_EXPN_TAG,
+        IST_TOTAL,
+        df.to_string(index=False),
+    )
+    for row in df.itertuples(index=False):
+        if row.Remaining != "" and row.Remaining < 0:
+            ctx.logger.warning(
+                "%s: %d Personen mehr als Allocation (%d)",
+                row[0],
+                -row.Remaining,
+                row.Allocation,
+            )
+
+
 def write_group_files(
     ctx: wsjrdp2027.WsjRdpContext, people: list[Person], label: str
 ) -> int:
@@ -1726,6 +1863,7 @@ def main() -> None:
                     REGISTRATION_NUMBER_COLUMN,
                 )
             used_by_role = count_already_registered(conn)
+            used_by_ist, not_registered_ist = count_ist_subgroups(conn)
             if n := sum(used_by_role.values()):
                 ctx.logger.info(
                     "%d Personen mit %s werden nicht erneut exportiert",
@@ -1790,6 +1928,9 @@ def main() -> None:
             ctx.logger.warning("%d Warnungen, siehe %s", len(warnings), warnings_path)
 
         log_allocation_summary(ctx, allocation_summary(people, used_by_role))
+        log_ist_allocation_summary(
+            ctx, ist_allocation_summary(people, used_by_ist, not_registered_ist)
+        )
 
 
 if __name__ == "__main__":
