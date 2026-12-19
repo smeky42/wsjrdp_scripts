@@ -26,6 +26,9 @@ __all__ = [
 
 _JSON_API_MEDIA_TYPE = "application/vnd.api+json"
 
+# Seconds: the app plans an upload and writes a run within the request.
+_SYNC_TIMEOUT = 600.0
+
 
 @_dataclasses.dataclass(frozen=True, slots=True, kw_only=True)
 class HitobitoConfig:
@@ -381,6 +384,92 @@ class HitobitoClient:
         _raise_for_status(response)
         return response.json()
 
+    # ==================================================================================
+    # Synchronisation (Fin::SyncApiController in the wagon, doc/fin/sync.md)
+    # ==================================================================================
+
+    # The API key needs the scope finance:write and an acting person on the
+    # finance write tier (purpose ``finance_import``). A run answers as a dict:
+    # ``id``, ``status``, ``lifecycle``, ``can_be_applied``, ``can_be_deleted``,
+    # ``warnings_to_confirm``, ``plan_digest``, ``stats``, ``discarded_files``
+    # and ``parts`` (``key``, ``status``, ``counts``, ``error``, ``notices``).
+
+    @staticmethod
+    def sync_run_path(run_id: int, action: str | None = None) -> str:
+        """
+        >>> HitobitoClient.sync_run_path(7)
+        'fin/sync/api/runs/7'
+        >>> HitobitoClient.sync_run_path(7, "apply")
+        'fin/sync/api/runs/7/apply'
+        """
+        base = f"fin/sync/api/runs/{int(run_id)}"
+        return base if action is None else f"{base}/{action}"
+
+    def start_moss_csv_sync(
+        self,
+        files: _collections_abc.Sequence[tuple[str, bytes]],
+        *,
+        sync_dry_run: bool = False,
+        account_key: str | None = None,
+    ) -> dict[str, _typing.Any] | None:
+        """Upload Moss exports, as ``(filename, bytes)``; the app keeps the
+        known files, names the others and plans a run. It writes nothing to
+        its tables yet. With *sync_dry_run* the run can never be applied; it
+        is also sent in a dry run of this client. *account_key* lets the app
+        look up new users in the Moss API, read only. ``None`` when a dry run
+        skips the request. Two files of one kind or no known file raise
+        :class:`HitobitoApiError` (422, ``files`` in its body)."""
+        response = self._request(
+            "POST",
+            "fin/sync/api/moss_csv/runs",
+            read_only=sync_dry_run,
+            timeout=_SYNC_TIMEOUT,
+            data={
+                "dry_run": "1" if sync_dry_run else "0",
+                **({"account_key": account_key} if account_key else {}),
+            },
+            files=[("files[]", (name, content, "text/csv")) for name, content in files],
+        )
+        if response is None:
+            return None
+        _raise_for_status(response)
+        return response.json()
+
+    def get_sync_run(self, run_id: int) -> dict[str, _typing.Any]:
+        """The run as the app answers it."""
+        response = self.get(self.sync_run_path(run_id))
+        assert response is not None  # a dry run sends GET too
+        _raise_for_status(response)
+        return response.json()
+
+    def apply_sync_run(
+        self, run_id: int, *, plan_digest: str, warnings_confirmed: bool = False
+    ) -> dict[str, _typing.Any] | None:
+        """Write the run, if its plans still have *plan_digest*; else
+        :class:`HitobitoApiError` with status 409. Warnings must be confirmed
+        when the run has ``warnings_to_confirm``. ``None`` in a dry run."""
+        response = self.post(
+            self.sync_run_path(run_id, "apply"),
+            timeout=_SYNC_TIMEOUT,
+            data={
+                "plan_digest": plan_digest,
+                "warnings_confirmed": "1" if warnings_confirmed else "0",
+            },
+        )
+        if response is None:
+            return None
+        _raise_for_status(response)
+        return response.json()
+
+    def delete_sync_run(self, run_id: int) -> bool:
+        """Delete a run that has not written, with its files; `False` when a
+        dry run skips the request."""
+        response = self._request("DELETE", self.sync_run_path(run_id))
+        if response is None:
+            return False
+        _raise_for_status(response)
+        return True
+
     def _get_json_api(self, path: str, params: dict[str, _typing.Any]) -> dict:
         response = self.get(
             path, params=params, headers={"Accept": _JSON_API_MEDIA_TYPE}
@@ -390,13 +479,17 @@ class HitobitoClient:
         response.raise_for_status()
         return response.json()
 
-    def _request(self, method: str, path: str, **kwargs) -> _requests.Response | None:
+    def _request(
+        self, method: str, path: str, *, read_only: bool = False, **kwargs
+    ) -> _requests.Response | None:
+        """*read_only* marks a request other than GET that changes no data a
+        dry run protects; a dry run sends it."""
         method = method.upper()
         # The token goes along with every request, so only to the configured host.
         if "://" in path:
             raise ValueError(f"expected a path relative to the Hitobito URL: {path!r}")
         url = self._config.hitobito_url.rstrip("/") + "/" + path.lstrip("/")
-        read_only = method == "GET"
+        read_only = read_only or method == "GET"
         if self._dry_run and not read_only:
             self._logger.info(f"[dry-run] [skipped] {method} {url}")
             return None

@@ -1,216 +1,144 @@
 #!/usr/bin/env -S uv run
-"""Sync Moss user attributes into Hitobito ``people.additional_info``.
+"""Sync Moss exports into Hitobito through the app's Synchronisation.
 
-Reads a Moss user-export CSV with the columns
+Uploads one or more Moss CSV exports (e.g. ``users.csv``, German or English
+header) to Hitobito. The app reads them, keeps the known ones with the run and
+shows the plan; this script logs it, asks for approval and then lets the app
+write exactly that plan. The script itself writes nothing to the database.
 
-    name, status, email, phone, team, role
+    ./accounting_tools/sync_moss_users.py users.csv
+    ./accounting_tools/sync_moss_users.py --lookup-account wsjrdp_read users.csv
+    ./accounting_tools/sync_moss_users.py --dry-run users.csv
 
-and, for every row whose *email* matches a Hitobito person's
-``additional_info->>'moss_email'`` (case-insensitive), sets/updates these
-``additional_info`` fields on that person:
+* ``--lookup-account`` lets the app look up users it does not know yet in the
+  Moss API, read only, so it can create them. Without it they are only named.
+* ``--dry-run`` starts a run that can never be applied. It stays in Hitobito
+  (Finanzen > Synchronisation > Moss CSV) for a look at the preview.
+* A run that is not approved is deleted again.
 
-  * ``moss_status``  <- ``status``  (e.g. ACTIVE / INVITED / DEACTIVATED)
-  * ``moss_phone``   <- ``phone``
-  * ``moss_team``    <- ``team``
-  * ``moss_roles``   <- ``role``    (whitespace-split into a list of tokens,
-                                     e.g. ``"TEAMLEAD USER"`` -> ``["TEAMLEAD",
-                                     "USER"]``)
-
-The CSV is read as cp1252 (the Moss export encoding). An empty CSV value clears
-the corresponding field (the fields mirror the export). Only actually-changed
-fields are written, and a PaperTrail version is recorded per change. CSV rows
-whose email matches no Hitobito person are reported and skipped.
-
-Safety:
-  * ``--dry-run`` computes and reports the changes but writes nothing.
-  * Non-production runs ask for confirmation before writing.
-  * Production runs additionally require the ``require_approval_to_run_in_prod``
-    gate.
-
-This tool reads from and (unless dry-run) writes ``additional_info`` back to the
-Hitobito database; it changes nothing else.
+The API key is the one of purpose ``finance_import`` (scope ``finance:write``,
+an acting person on the finance write tier).
 """
 
 from __future__ import annotations
 
-import collections
-import csv
-import dataclasses
 import logging
 import pathlib
 import sys
 import typing as _typing
 
 import wsjrdp2027
+from wsjrdp2027._internal.hitobito_client import HitobitoApiError
 
 
 if _typing.TYPE_CHECKING:
-    from wsjrdp2027 import PgConnectionLike
+    from wsjrdp2027._internal.hitobito_client import HitobitoClient
 
 _SELF_NAME = pathlib.Path(__file__).stem
 _LOGGER = logging.getLogger(__name__)
-
-# The Moss export is Windows-1252 encoded (e.g. "ö" as byte 0xF6).
-_CSV_ENCODING = "cp1252"
-
-_CSV_COLUMNS = ("name", "status", "email", "phone", "team", "role")
-
-# additional_info field <- Moss user attribute.
-_FIELDS = ("moss_status", "moss_phone", "moss_team", "moss_roles")
-
-
-@dataclasses.dataclass(frozen=True)
-class _MossUser:
-    """One row of the Moss user-export CSV."""
-
-    name: str
-    status: str
-    email: str
-    phone: str
-    team: str
-    roles: list[str]
-
-    @classmethod
-    def from_row(cls, row: dict) -> _MossUser:
-        def s(key: str) -> str:
-            return (row.get(key) or "").strip()
-
-        return cls(
-            name=s("name"),
-            status=s("status"),
-            email=s("email"),
-            phone=s("phone"),
-            team=s("team"),
-            roles=s("role").split(),
-        )
-
-    @property
-    def email_key(self) -> str:
-        return self.email.lower()
-
-
-@dataclasses.dataclass
-class _Stats:
-    matched: int = 0
-    unmatched: int = 0
-    ambiguous: int = 0
-    changed: int = 0
-    unchanged: int = 0
-    per_field: collections.Counter = dataclasses.field(
-        default_factory=collections.Counter
-    )
+_API_PURPOSE = "finance_import"
 
 
 def create_argument_parser():
     import argparse
 
-    p = argparse.ArgumentParser(description="Sync a Moss user CSV into Hitobito.")
-    p.add_argument("csv_file", help="Moss user-export CSV file (cp1252).")
+    p = argparse.ArgumentParser(description="Sync Moss CSV exports into Hitobito.")
+    p.add_argument("csv_files", nargs="+", help="Moss CSV export(s).")
     p.add_argument(
-        "--limit",
-        type=lambda s: int(s, base=10),
+        "--lookup-account",
         default=None,
-        help="Only process the first N CSV rows (useful for testing).",
+        help="Moss API account the app may read new users with.",
     )
     return p
 
 
-def read_moss_users(path: str | pathlib.Path) -> list[_MossUser]:
-    with open(path, encoding=_CSV_ENCODING, newline="") as f:
-        reader = csv.DictReader(f)
-        missing = set(_CSV_COLUMNS) - set(reader.fieldnames or [])
-        if missing:
-            raise RuntimeError(
-                f"CSV {path} is missing column(s): {sorted(missing)} "
-                f"(found {reader.fieldnames})"
-            )
-        users = [_MossUser.from_row(row) for row in reader]
-    return [u for u in users if u.email]
-
-
-def load_people_by_moss_email(
-    conn: PgConnectionLike,
-) -> dict[str, list[wsjrdp2027.Person]]:
-    """Map lower-cased ``moss_email`` -> Hitobito people that carry it."""
-    rows = wsjrdp2027.pg_select_dict_rows(
-        conn,
-        t"SELECT id, first_name, last_name, status, additional_info "
-        t"FROM people WHERE additional_info->>'moss_email' IS NOT NULL",
-    )
-    by_email: dict[str, list[wsjrdp2027.Person]] = collections.defaultdict(list)
-    for row in rows:
-        person = wsjrdp2027.Person(**row)
-        email = (person.moss_email_or_none or "").strip().lower()
-        if email:
-            by_email[email].append(person)
-    return by_email
-
-
-def compute_updates(
-    users: list[_MossUser],
-    people_by_email: dict[str, list[wsjrdp2027.Person]],
-) -> tuple[list[dict], _Stats]:
-    """Apply the desired Moss fields to matched people and collect the changes."""
-    stats = _Stats()
-    updates: list[dict] = []
-    for user in users:
-        people = people_by_email.get(user.email_key)
-        if not people:
-            stats.unmatched += 1
-            _LOGGER.warning(
-                "No Hitobito person with moss_email=%s (Moss user %r)",
-                user.email,
-                user.name,
-            )
-            continue
-        if len(people) > 1:
-            stats.ambiguous += 1
-            _LOGGER.warning(
-                "moss_email=%s matches %s Hitobito people %s - skipping",
-                user.email,
-                len(people),
-                [p.id for p in people],
-            )
-            continue
-
-        stats.matched += 1
-        person = people[0]
-        # Empty values become None, which clears the field (mirror the CSV).
-        person.moss_status = user.status or None
-        person.moss_phone = user.phone or None
-        person.moss_team = user.team or None
-        person.moss_roles = user.roles or None
-
-        person_updates = person.additional_info_updates_list()
-        if not person_updates:
-            stats.unchanged += 1
-            continue
-        stats.changed += 1
-        updates.extend(person_updates)
-        changed = {
-            key: old_new
-            for upd in person_updates
-            for key, old_new in upd.items()
-            if key != "id"
-        }
-        for key in changed:
-            stats.per_field[key] += 1
-        _LOGGER.info("%s %s: %s", person.id, person.full_name, changed)
-    return updates, stats
-
-
-def _log_stats(stats: _Stats) -> None:
-    _LOGGER.info("")
+def log_run(run: dict, run_url: str) -> None:
     _LOGGER.info(
-        "Matched %s, changed %s, unchanged %s, unmatched %s, ambiguous %s",
-        stats.matched,
-        stats.changed,
-        stats.unchanged,
-        stats.unmatched,
-        stats.ambiguous,
+        "Run %s: %s, %s  %s", run["id"], run["status"], run["lifecycle"], run_url
     )
-    for field in _FIELDS:
-        _LOGGER.info("  %-12s changes: %s", field, stats.per_field.get(field, 0))
+    for file in run.get("discarded_files") or []:
+        _LOGGER.warning(
+            "Discarded %s (%s bytes): %s",
+            file["filename"],
+            file["size"],
+            file["reason"],
+        )
+    for part in run["parts"]:
+        counts = ", ".join(
+            f"{n} {action}" for action, n in sorted(part["counts"].items())
+        )
+        _LOGGER.info(
+            "  %s: %s, %s", part["key"], part["status"], counts or "no changes"
+        )
+        if part.get("error"):
+            _LOGGER.error("    %s", part["error"])
+        for notice in part["notices"]:
+            log = _LOGGER.warning if notice["level"] == "warning" else _LOGGER.info
+            log("    [%s] %s", notice["level"], notice["message"])
+    if run.get("error"):
+        _LOGGER.error("  %s", run["error"])
+
+
+def approval_prompt(run: dict) -> str:
+    changes = sum(sum(part["counts"].values()) for part in run["parts"])
+    prompt = f"Write {changes} change(s) of run {run['id']} to Hitobito"
+    if run["warnings_to_confirm"]:
+        prompt += ", with the warnings above read"
+    return prompt + "?"
+
+
+def sync(
+    ctx: wsjrdp2027.WsjRdpContext,
+    client: HitobitoClient,
+    paths: list[pathlib.Path],
+    *,
+    lookup_account: str | None,
+) -> int:
+    files = [(path.name, path.read_bytes()) for path in paths]
+    run = client.start_moss_csv_sync(
+        files, sync_dry_run=ctx.dry_run, account_key=lookup_account
+    )
+    assert run is not None  # a sync dry run is sent in a dry run too
+    run_url = f"{ctx.config.hitobito_url.rstrip('/')}/fin/sync/runs/{run['id']}"
+    log_run(run, run_url)
+
+    if ctx.dry_run:
+        _LOGGER.warning("DRY RUN - run %s stays as a preview.", run["id"])
+        return 0
+    if run["status"] == "unchanged":
+        _LOGGER.info("Nothing to write.")
+        return 0
+    if not run["can_be_applied"]:
+        _LOGGER.error("Run %s cannot be applied; it stays for a look.", run["id"])
+        return 1
+    applied = None
+    try:
+        prompt = approval_prompt(run)
+        if ctx.is_production:
+            ctx.require_approval_to_run_in_prod(prompt=prompt)
+        elif not ctx.console_confirm(prompt):
+            _LOGGER.info("Not approved.")
+            return 1
+        applied = client.apply_sync_run(
+            run["id"],
+            plan_digest=run["plan_digest"],
+            warnings_confirmed=run["warnings_to_confirm"],
+        )
+    finally:
+        if applied is None:
+            delete_run(client, run["id"])
+    assert applied is not None
+    log_run(applied, run_url)
+    return 0 if applied["status"] == "applied" else 1
+
+
+def delete_run(client: HitobitoClient, run_id: int) -> None:
+    """A run that was not applied goes; it stays if the app still works on it."""
+    try:
+        client.delete_sync_run(run_id)
+        _LOGGER.info("Run %s deleted.", run_id)
+    except HitobitoApiError as e:
+        _LOGGER.warning("Run %s not deleted: %s", run_id, e)
 
 
 def main(argv=None) -> int:
@@ -222,47 +150,10 @@ def main(argv=None) -> int:
     out_base = ctx.make_out_path(_SELF_NAME + "__{{ filename_suffix }}")
     ctx.configure_log_file(out_base.with_suffix(".log"))
 
-    csv_file = ctx.parsed_args.csv_file
-    users = read_moss_users(csv_file)
-    if ctx.parsed_args.limit is not None:
-        users = users[: ctx.parsed_args.limit]
-    _LOGGER.info("Read %s Moss user(s) from %s", len(users), csv_file)
-
+    paths = [pathlib.Path(name) for name in ctx.parsed_args.csv_files]
     with ctx:
-        conn = ctx.hitobito_psycopg_connection(read_only=True)
-        people_by_email = load_people_by_moss_email(conn)
-        _LOGGER.info(
-            "Loaded %s Hitobito person/people with a moss_email",
-            sum(len(v) for v in people_by_email.values()),
-        )
-
-        updates, stats = compute_updates(users, people_by_email)
-        _log_stats(stats)
-
-        if not updates:
-            _LOGGER.info("Nothing to write.")
-            return 0
-
-        if ctx.dry_run:
-            _LOGGER.warning(
-                "DRY RUN - not writing %s field update(s) across %s people.",
-                len(updates),
-                stats.changed,
-            )
-            return 0
-
-        ctx.require_approval_to_run_in_prod(
-            prompt=(
-                f"Apply {len(updates)} additional_info field update(s) "
-                f"to {stats.changed} people?"
-            )
-        )
-        ctx.update_people_additional_info(updates, console_confirm=True)
-        _LOGGER.info(
-            "Applied %s field update(s) across %s people.", len(updates), stats.changed
-        )
-
-    return 0
+        client = ctx.get_hitobito_client(_API_PURPOSE)
+        return sync(ctx, client, paths, lookup_account=ctx.parsed_args.lookup_account)
 
 
 if __name__ == "__main__":

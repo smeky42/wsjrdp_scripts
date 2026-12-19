@@ -3,13 +3,18 @@ from __future__ import annotations
 import pytest
 import requests
 from wsjrdp2027._context import WsjRdpContext, WsjRdpContextConfig
-from wsjrdp2027._internal.hitobito_client import HitobitoClient, HitobitoConfig
+from wsjrdp2027._internal.hitobito_client import (
+    HitobitoApiError,
+    HitobitoClient,
+    HitobitoConfig,
+)
 
 
 class _FakeResponse:
     def __init__(self, payload=None, status_code=200):
         self._payload = payload
         self.status_code = status_code
+        self.url = "https://hitobito.example/"
 
     def raise_for_status(self):
         if self.status_code >= 400:
@@ -156,6 +161,49 @@ class Test_HitobitoClient_link_internal_transfers:
 
         with pytest.raises(requests.HTTPError, match="403"):
             _client().link_internal_transfers()
+
+
+class Test_HitobitoClient_sync:
+    def test_uploads_the_files_and_returns_the_run(self):
+        _FakeSession.replies = [_FakeResponse({"id": 7, "status": "planned"}, 201)]
+
+        run = _client().start_moss_csv_sync(
+            [("users.csv", b"a,b\n")], account_key="lesen"
+        )
+
+        assert run == {"id": 7, "status": "planned"}
+        ((method, url, kwargs),) = _FakeSession.instances[0].calls
+        assert (method, url) == (
+            "POST",
+            "https://hitobito.example/fin/sync/api/moss_csv/runs",
+        )
+        assert kwargs["data"] == {"dry_run": "0", "account_key": "lesen"}
+        assert kwargs["files"] == [("files[]", ("users.csv", b"a,b\n", "text/csv"))]
+
+    def test_a_dry_run_sends_only_a_sync_dry_run(self):
+        client = _client(dry_run=True)
+
+        assert client.start_moss_csv_sync([("users.csv", b"")]) is None
+        assert client.apply_sync_run(7, plan_digest="d") is None
+        assert client.delete_sync_run(7) is False
+        assert _FakeSession.instances == []
+
+        client.start_moss_csv_sync([("users.csv", b"")], sync_dry_run=True)
+        ((_method, _url, kwargs),) = _FakeSession.instances[0].calls
+        assert kwargs["data"]["dry_run"] == "1"
+
+    def test_apply_sends_the_digest_and_raises_on_a_conflict(self):
+        _FakeSession.replies = [
+            _FakeResponse({"errors": [{"code": "changed", "message": "geändert"}]}, 409)
+        ]
+
+        with pytest.raises(HitobitoApiError, match="changed") as info:
+            _client().apply_sync_run(7, plan_digest="abc", warnings_confirmed=True)
+
+        assert info.value.status == 409
+        ((method, url, kwargs),) = _FakeSession.instances[0].calls
+        assert url == "https://hitobito.example/fin/sync/api/runs/7/apply"
+        assert kwargs["data"] == {"plan_digest": "abc", "warnings_confirmed": "1"}
 
 
 def _people(*ids):
