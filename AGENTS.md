@@ -216,6 +216,55 @@ re-exported names from `wsjrdp2027`.
 - Individual throwaway scripts live in `*/one-shots/`.
 
 
+## Writing texts (docs, comments, commit messages)
+
+Comments age poorly. Document a change in this order:
+
+1. **Code that speaks for itself.** Split and name functions,
+   variables and tests so that they explain themselves.
+2. **`docs/`** for how-tos and design decisions. A module or
+   script docstring says what it does and how to call it, not how it
+   was built.
+3. **The commit message** for the reason of a change. Match the length
+   of the human commits (those without a `Co-Authored-By` line): one
+   subject line, at most 3 more lines, often only the subject.
+4. **A comment** only if it is about this exact code, cannot be said
+   by the means above, and matters every time the code is read.
+
+Rules for all texts:
+
+- Keep them short. A new comment is shorter than the comments around
+  it.
+- Write for a reader without history: never mention earlier versions,
+  earlier attempts or the conversation that led to the change.
+- Do not reference names or locations in other files from a comment.
+  They go out of date.
+- The language rules for commit messages below apply to docs and
+  comments too.
+- The data-protection rules above apply to every text.
+
+
+## Language of commit messages
+
+- ALWAYS write commit messages in English.
+- Also use English for terms that the app shows in German. This includes
+  bookkeeping terms, role names, page titles and all other labels.
+  Examples: "personal account" for Kreditor, "ledger account" for
+  Sachkonto, "cost center" for Kostenstelle, "booking" for Buchung.
+- Use a German term only if it has no fixed English form. Put it in
+  quotes.
+- Write simple technical English. Use ASD-STE100 Simplified Technical
+  English as a guide. Follow its main rules about 80% of the time:
+  - Write short sentences. Use 20 words or fewer.
+  - Write one topic in each sentence.
+  - Use the active voice.
+  - Use the simple present or the simple past tense.
+  - Use common words. Give each word one meaning only.
+  - Use the same word for the same thing every time.
+  - Do not use idioms, figures of speech or filler words.
+  - Use "the" and "a" when they make a sentence clearer.
+
+
 ## Integration tests (`integration-tests/`)
 
 Under `integration-tests/` live tests that work on the independent
