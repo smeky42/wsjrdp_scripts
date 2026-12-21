@@ -1,10 +1,13 @@
-"""Tests for the DATEV CP1252 transliteration.
+"""Tests for the DATEV helpers, mainly the CP1252 transliteration.
 
 DATEV exports are Windows-1252. `to_win1252_compatible` reproduces the
 transliteration DATEV applies, so it is also the canonical form for comparing a
 value read from a DATEV export against a Unicode value in our database (see
 doc/fin/datev_cp1252.md in the hitobito_wsjrdp_2027 wagon).
 """
+
+import datetime
+import os
 
 import pytest
 import wsjrdp2027
@@ -122,3 +125,42 @@ def test_stored_value_only_ever_ratchets_up(rich: str, reduced: str):
         if not win1252_matches_stored(datev, stored):
             stored = datev  # importer would update
     assert stored == rich
+
+
+def test_account_kind_of_personal_accounts_follows_the_first_digit() -> None:
+    kind = wsjrdp2027.datev.account_kind_for_account_number
+    assert [kind(n) for n in ("700154", "812345", "912345")] == ["CREDITOR"] * 3
+    assert [kind(n) for n in ("100001", "612345")] == ["DEBITOR"] * 2
+    assert [kind(n) for n in ("012345", "7A0001", "７00001", "")] == ["UNKNOWN"] * 4
+    assert kind("7000001", ledger_length=6) == "CREDITOR"
+
+
+def test_dtvf_created_at_is_german_local_time_stored_as_utc(tmp_path) -> None:
+    file_created_at = wsjrdp2027.datev.datev_file_created_at
+    winter = tmp_path / "winter.csv"
+    winter.write_text('"EXTF";700;16;"Debitoren/Kreditoren";5;20260115103000123;\n')
+    summer = tmp_path / "summer.csv"
+    summer.write_text('"DTVF";700;16;"Debitoren/Kreditoren";5;20260715103000123;\n')
+    utc = datetime.UTC
+    assert file_created_at(winter) == datetime.datetime(2026, 1, 15, 9, 30, tzinfo=utc)
+    assert file_created_at(summer) == datetime.datetime(2026, 7, 15, 8, 30, tzinfo=utc)
+    assert wsjrdp2027.datev.parse_dtvf_created_at("20261332000000000") is None
+
+
+def test_file_without_dtvf_header_uses_xlsx_created_else_mtime(tmp_path) -> None:
+    import openpyxl
+
+    workbook = openpyxl.Workbook()
+    workbook.properties.created = datetime.datetime(2026, 3, 1, 12, 0)  # noqa: DTZ001
+    xlsx = tmp_path / "kost.xlsx"
+    workbook.save(xlsx)
+    plain = tmp_path / "konten.csv"
+    plain.write_text("Konto von;Beschriftung\n")
+    os.utime(plain, (0, 1_700_000_000))
+    utc = datetime.UTC
+    assert wsjrdp2027.datev.datev_file_created_at(xlsx) == datetime.datetime(
+        2026, 3, 1, 12, 0, tzinfo=utc
+    )
+    assert wsjrdp2027.datev.datev_file_created_at(plain) == (
+        datetime.datetime.fromtimestamp(1_700_000_000, utc)
+    )

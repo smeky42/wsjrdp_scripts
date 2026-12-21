@@ -1,13 +1,17 @@
 from __future__ import annotations
 
+import csv as _csv
+import datetime as _datetime
 import logging as _logging
 import pathlib as _pathlib
 import typing as _typing
+import zoneinfo as _zoneinfo
+
+from ._internal.account_numbers import DEFAULT_LEDGER_ACCOUNT_NUMBER_LENGTH
 
 
 if _typing.TYPE_CHECKING:
     import collections.abc as _collections_abc
-    import datetime as _datetime
 
     import psycopg as _psycopg
 
@@ -28,7 +32,8 @@ ACCOUNT_KIND_BANK = "BANK"  # Bank-/Kassenkonten (Aktiva), z. B. 18xxx
 ACCOUNT_KIND_TRANSIT = "TRANSIT"  # Geldtransit (Aktiva), z. B. 13xxx
 ACCOUNT_KIND_CLEARING = "CLEARING"  # Verrechnungskonten, z. B. 36xxx
 ACCOUNT_KIND_LIABILITY = "LIABILITY"  # Verbindlichkeiten, z. B. 33xxx/37xxx
-ACCOUNT_KIND_CREDITOR = "CREDITOR"  # Kreditoren / Lieferanten (Personenkonten), 700xxx
+ACCOUNT_KIND_CREDITOR = "CREDITOR"  # Kreditoren / Lieferanten, 7xxxxx-9xxxxx
+ACCOUNT_KIND_DEBITOR = "DEBITOR"  # Debitoren / Kunden, 1xxxxx-6xxxxx
 ACCOUNT_KIND_INCOME = "INCOME"  # Ertraege / Einnahmen, z. B. 4xxxx, 71000
 ACCOUNT_KIND_EXPENSE = "EXPENSE"  # Aufwendungen, z. B. 6xxxx
 ACCOUNT_KIND_EQUITY = "EQUITY"  # Eigenkapital / Saldenvortrag, z. B. 9xxxx
@@ -41,16 +46,18 @@ ACCOUNT_KIND_UNKNOWN = "UNKNOWN"
 PROFIT_LOSS_ACCOUNT_KINDS = frozenset({ACCOUNT_KIND_INCOME, ACCOUNT_KIND_EXPENSE})
 
 
-def account_kind_for_account_number(number: str | None) -> str:
+def account_kind_for_account_number(
+    number: str | None, ledger_length: int = DEFAULT_LEDGER_ACCOUNT_NUMBER_LENGTH
+) -> str:
     """Classify a (mapped, SKR42) DATEV account number into a short account-type
     code (the DATEV "Kontenart"). Placeholder number-based mapping until a real
     DATEV account export is available; see the ``ACCOUNT_KIND_*`` constants."""
     if not number:
         return ACCOUNT_KIND_UNKNOWN
     n = str(number).strip()
-    if len(n) == 6 and n.startswith("7"):
-        return ACCOUNT_KIND_CREDITOR  # 700xxx personal accounts (Kreditoren)
-    if len(n) == 5:
+    if len(n) == ledger_length + 1 and n.isascii() and n.isdigit() and n[0] != "0":
+        return ACCOUNT_KIND_CREDITOR if n[0] in "789" else ACCOUNT_KIND_DEBITOR
+    if len(n) == ledger_length:
         if n.startswith("13"):
             return ACCOUNT_KIND_TRANSIT
         if n.startswith("18"):
@@ -69,6 +76,61 @@ def account_kind_for_account_number(number: str | None) -> str:
         if first == "9":  # 90000 Saldenvortrag
             return ACCOUNT_KIND_EQUITY
     return ACCOUNT_KIND_UNKNOWN
+
+
+_DATEV_TIME_ZONE = _zoneinfo.ZoneInfo("Europe/Berlin")
+_DTVF_HEADER_MARKERS = ("DTVF", "EXTF")
+_XLSX_SUFFIXES = (".xlsx", ".xlsm")
+
+
+def parse_dtvf_created_at(value: str | None) -> _datetime.datetime | None:
+    """DTVF header field 'Erzeugt am', YYYYMMDDHHMMSSFFF, as a naive local time."""
+    s = (value or "").strip()
+    if len(s) < 14 or not s[:14].isdigit():
+        return None
+    try:
+        return _datetime.datetime.strptime(s[:14], "%Y%m%d%H%M%S")  # noqa: DTZ007
+    except ValueError:
+        return None
+
+
+def _dtvf_created_at_utc(path: _pathlib.Path) -> _datetime.datetime | None:
+    with path.open(encoding="cp1252", newline="", errors="replace") as f:
+        header = next(_csv.reader(f, delimiter=";"), [])
+    if not header or header[0].strip() not in _DTVF_HEADER_MARKERS:
+        return None
+    local = parse_dtvf_created_at(header[5] if len(header) > 5 else None)
+    if local is None:
+        return None
+    return local.replace(tzinfo=_DATEV_TIME_ZONE).astimezone(_datetime.UTC)
+
+
+def _xlsx_created_at_utc(path: _pathlib.Path) -> _datetime.datetime | None:
+    import openpyxl  # type: ignore[import-untyped]
+
+    wb = openpyxl.load_workbook(path, read_only=True)
+    try:
+        created = wb.properties.created
+    finally:
+        wb.close()
+    if created is None:
+        return None
+    if created.tzinfo is None:
+        return created.replace(tzinfo=_datetime.UTC)
+    return created.astimezone(_datetime.UTC)
+
+
+def datev_file_created_at(path: _pathlib.Path) -> _datetime.datetime:
+    """When a DATEV export file was created, in UTC: the DTVF header time
+    (German local time), else the xlsx property "created", else the file's
+    modification time."""
+    if path.suffix.lower() in _XLSX_SUFFIXES:
+        created = _xlsx_created_at_utc(path)
+    else:
+        created = _dtvf_created_at_utc(path)
+    if created is not None:
+        return created
+    return _datetime.datetime.fromtimestamp(path.stat().st_mtime, _datetime.UTC)
 
 
 def account_kind_is_profit_loss(account_kind: str | None) -> bool:
