@@ -1,59 +1,50 @@
 #!/usr/bin/env -S uv run
-"""Import cost-center master data into wsjrdp_cost_centers, auto-detecting the
-source of each given file.
+"""Import cost-center master data from DATEV KOST-Stammdaten reports into
+wsjrdp_cost_centers.
 
-Supported sources (detected per file):
+Each file is a KOST-Stammdaten report (.xlsx, header row containing
+"Kostenstelle/-träger"). It writes ONLY number, name (Langbezeichnung) and
+short_name (Kurzbezeichnung). The report is CP1252-limited: name and
+short_name are compared transliteration-aware, so a stored Unicode value is
+never degraded by its DATEV transliteration (see doc/fin/datev_cp1252.md in
+the wagon); an empty field never clears a stored value. A number that is not
+only letters and digits, or that is on more than one row, is skipped with a
+warning.
 
-  * Moss cost-center export (.csv, column "Cost Center Number") -- writes name,
-    moss_status and manager_name (with the manager-person linking below).
-  * DATEV KOST-Stammdaten report (.xlsx, header row containing
-    "Kostenstelle/-traeger") -- writes ONLY number, name (Langbezeichnung) and
-    short_name (Kurzbezeichnung). The DATEV report is CP1252-limited: name and
-    short_name are compared transliteration-aware, so a stored Unicode value is
-    never degraded by its DATEV transliteration (see doc/fin/datev_cp1252.md in
-    the wagon); an empty DATEV field never clears a stored value.
+datev_seen_at of every number in a file becomes the file's creation time when
+that is newer. After the import, the script logs the stored numbers the file
+did not contain.
 
 Before writing, the stored rows are loaded (read-only) and diffed against the
-CSV. Cost centers whose target state (name, moss_status, manager_name) equals
-the stored state are NOT touched; the remainder is split into explicit INSERTs
-(unknown number) and UPDATEs (no upsert), so a re-run of the same CSV touches
-nothing. The ``status`` column is taken from the CSV "Status" column,
-normalised to active/deactivated (the Moss vocabulary, shared with suppliers). created_at / updated_at are set here (created_at
-only on insert). additional_info is left at its default (empty) and reserved for
-future data.
-
-The CSV "Manager" column is stored verbatim in manager_name. Whenever that name
-CHANGES, the person link (manager_person_id) is cleared, because it may still
-point at the previous manager. Afterwards the still-unlinked names are resolved
-to a Person when they match exactly one -- on the full first name, else on its
-first token (Moss uses the everyday first name, hitobito the full official one);
-see _link_manager_persons; use --no-link-managers Only rows whose manager_person_id is still NULL are resolved, so a manual
-correction in the app survives a re-import as long as the name stays the same.
-
-Expected Moss CSV columns: "Cost Center Number", "Cost Center Name",
-"Status", "Manager". Both sources can be passed in one call: all files are
-merged (in argument order; for the DATEV file a mere CP1252 transliteration
-never overwrites an earlier Unicode value) into ONE plan with a single
-apply() at the end. The production approval is only requested when there is
-actually something to insert or update.
+files. Cost centers whose target state equals the stored state are NOT
+touched; the remainder is split into explicit INSERTs (unknown number) and
+UPDATEs (no upsert), so a re-run of the same files touches nothing.
+created_at / updated_at are set here (created_at only on insert). All files
+are merged (in argument order) into ONE plan with a single apply() at the
+end. The production approval is only requested when there is something to
+write.
 """
 
 from __future__ import annotations
 
-import csv as _csv
 import logging as _logging
 import pathlib as _pathlib
 import sys as _sys
-import typing as _typing
 
 import wsjrdp2027
+from wsjrdp2027._internal.account_numbers import (
+    drop_duplicate_numbers,
+    drop_irregular_numbers,
+)
+from wsjrdp2027._internal.datev_seen_at import (
+    DatevSeen,
+    apply_datev_seen_at,
+    count_datev_seen_at_updates,
+    log_numbers_not_in_file,
+)
 from wsjrdp2027._internal.single_table_upsert_plan import (
     SingleTableUpsertPlanBuilder,
 )
-
-
-if _typing.TYPE_CHECKING:
-    import psycopg as _psycopg
 
 
 _SELF_NAME = _pathlib.Path(__file__).stem
@@ -61,50 +52,13 @@ _LOGGER = _logging.getLogger(__name__)
 
 _TABLE_NAME = "wsjrdp_cost_centers"
 
-_STATUS_ACTIVE = "active"
-_STATUS_DEACTIVATED = "deactivated"
 
-
-def _normalize_status(raw: str | None) -> str:
-    value = (raw or "").strip().lower()
-    if value in ("", "active", "aktiv"):
-        return _STATUS_ACTIVE
-    if value.startswith("inactiv") or value in ("inaktiv", "deactivated"):
-        return _STATUS_DEACTIVATED
-    return value
-
-
-def _read_cost_centers(csv_path: str | _pathlib.Path) -> list[dict]:
-    """Read the cost centers from the Moss CSV; empty text fields become None."""
-    cost_centers: list[dict] = []
-    with _pathlib.Path(csv_path).open(encoding="utf-8-sig", newline="") as f:
-        for row in _csv.DictReader(f):
-            number = (row.get("Cost Center Number") or "").strip()
-            if not number:
-                continue
-            cost_centers.append(
-                {
-                    "number": number,
-                    "name": (row.get("Cost Center Name") or "").strip() or None,
-                    "moss_status": _normalize_status(row.get("Status")),
-                    "manager_name": (row.get("Manager") or "").strip() or None,
-                }
-            )
-    return cost_centers
-
-
-def _detect_source(path: _pathlib.Path) -> str:
-    """Return "moss" (CSV) or "datev" (KOST-Stammdaten xlsx) for a file."""
-    if path.suffix.lower() in (".xlsx", ".xlsm", ".xls"):
-        return "datev"
-    with path.open(encoding="utf-8-sig", newline="") as f:
-        header = f.readline()
-    if "Cost Center Number" in header:
-        return "moss"
-    raise SystemExit(
-        f"{path}: unbekanntes Kostenstellen-Format (erwartet Moss-CSV mit "
-        f"'Cost Center Number' oder DATEV KOST-Stammdaten .xlsx)."
-    )
+def _require_datev_kost(path: _pathlib.Path) -> None:
+    if path.suffix.lower() not in (".xlsx", ".xlsm", ".xls"):
+        raise SystemExit(
+            f"{path}: unbekanntes Kostenstellen-Format (erwartet DATEV "
+            f"KOST-Stammdaten .xlsx)."
+        )
 
 
 _DATEV_KOST_HEADER = ("Kostenstelle/-träger", "Langbezeichnung", "Kurzbezeichnung")
@@ -161,80 +115,9 @@ def _read_datev_kost(path: _pathlib.Path) -> list[dict]:
     return out
 
 
-# How a person's name is spelled out for the manager match. Two passes, tried in
-# order: the full first name, then only its first token -- Moss carries the
-# everyday first name while hitobito stores the full official one (middle names).
-_MANAGER_NAME_EXPRS = (
-    ("voller Vorname", "coalesce(p.first_name, '')"),
-    ("erster Vorname", "split_part(coalesce(p.first_name, ''), ' ', 1)"),
-)
-
-# Case-insensitive, whitespace-collapsed form of a name expression.
-_NORMALIZED = "lower(regexp_replace(btrim({expr}), '\\s+', ' ', 'g'))"
-
-
-def _link_manager_pass(cur, first_name_expr: str) -> int:
-    """One matching pass: link every still-unresolved manager_name that matches
-    EXACTLY ONE person on "<first_name_expr> <last_name>". Returns the number of
-    rows linked."""
-    person_name = _NORMALIZED.format(
-        expr=f"{first_name_expr} || ' ' || coalesce(p.last_name, '')"
-    )
-    cost_center_name = _NORMALIZED.format(expr="cc.manager_name")
-    import psycopg.sql
-
-    # No updated_at stamp: resolving the link is part of the import itself --
-    # a freshly imported row must keep updated_at = NULL.
-    query = psycopg.sql.SQL(
-        "UPDATE {table} cc SET manager_person_id = m.person_id"
-        " FROM ("
-        "   SELECT {person_name} AS full_name, min(p.id) AS person_id, count(*) AS n"
-        "   FROM people p GROUP BY 1"
-        " ) m"
-        " WHERE m.n = 1"
-        "   AND cc.manager_person_id IS NULL"
-        "   AND cc.manager_name IS NOT NULL"
-        "   AND {cost_center_name} = m.full_name"
-    ).format(
-        table=psycopg.sql.Identifier(_TABLE_NAME),
-        # Constant SQL expression fragments, composed from module constants
-        # only (no external values inside) -- hence the LiteralString casts.
-        person_name=psycopg.sql.SQL(_typing.cast("_typing.LiteralString", person_name)),
-        cost_center_name=psycopg.sql.SQL(cost_center_name),
-    )
-    cur.execute(query)
-    return cur.rowcount
-
-
-def _link_manager_persons(conn: _psycopg.Connection) -> None:
-    """Resolve manager_name to a Person (manager_person_id).
-
-    Runs the passes in _MANAGER_NAME_EXPRS in order; a name is only linked when
-    it matches EXACTLY ONE person, so an ambiguous or unknown name is left
-    unresolved rather than guessed. Only rows whose manager_person_id is still
-    NULL are touched, so a manual correction in the app is never overwritten and
-    an earlier (more exact) pass always wins. Idempotent."""
-    with conn.cursor() as cur:
-        total = 0
-        for label, expr in _MANAGER_NAME_EXPRS:
-            linked = _link_manager_pass(cur, expr)
-            total += linked
-            _LOGGER.info("Manager-Abgleich (%s): %d verknuepft.", label, linked)
-        import psycopg.sql
-
-        cur.execute(
-            psycopg.sql.SQL(
-                "SELECT count(*) FROM {table}"
-                " WHERE manager_name IS NOT NULL AND manager_person_id IS NULL"
-            ).format(table=psycopg.sql.Identifier(_TABLE_NAME))
-        )
-        row = cur.fetchone()
-        unresolved = row[0] if row else 0
-    _LOGGER.info(
-        "Manager: %d Kostenstelle(n) mit einer Person verknuepft, %d ohne eindeutigen Treffer.",
-        total,
-        unresolved,
-    )
+def _kost_rows(path: _pathlib.Path) -> list[dict]:
+    rows = drop_irregular_numbers(_read_datev_kost(path), path.name, _LOGGER)
+    return drop_duplicate_numbers(rows, path.name, _LOGGER)
 
 
 def create_argument_parser():
@@ -244,13 +127,7 @@ def create_argument_parser():
     p.add_argument(
         "files",
         nargs="+",
-        help="Kostenstellen-Dateien (Moss .csv und/oder DATEV KOST .xlsx); "
-        "die Quelle wird je Datei automatisch erkannt.",
-    )
-    p.add_argument(
-        "--no-link-managers",
-        action="store_true",
-        help="Do not resolve manager_name to a Person (leave manager_person_id untouched).",
+        help="DATEV KOST-Stammdaten .xlsx files.",
     )
     p.add_argument(
         "--rollback-for-testing",
@@ -261,17 +138,19 @@ def create_argument_parser():
     return p
 
 
-def _log_plan_summary(planned) -> None:
+def _log_plan_summary(planned, seen_at_updates: int) -> None:
     """Show what an approval would apply -- logged BEFORE the production
     approval is requested."""
     for table, counts in planned.operation_counts().items():
         _LOGGER.info(
-            "Planned for %s: %d INSERTs, %d UPDATEs, %d DELETEs (%d untouched).",
+            "Planned for %s: %d INSERTs, %d UPDATEs, %d DELETEs (%d untouched); "
+            "datev_seen_at moves forward on %d stored row(s).",
             table,
             counts.inserts,
             counts.updates,
             counts.deletes,
             len(planned.untouched_keys),
+            seen_at_updates,
         )
     for label, rows in (("INSERT", planned.inserts), ("UPDATE", planned.updates)):
         if not rows:
@@ -299,28 +178,24 @@ def main(argv=None):
         _TABLE_NAME, "number", [], time_zone=ctx.hitobito_time_zone
     )
     cp1252_columns: set[str] = set()
+    seens: list[DatevSeen] = []
     for raw_path in ctx.parsed_args.files:
         path = _pathlib.Path(raw_path)
-        source = _detect_source(path)
-        if source == "moss":
-            rows: list = _read_cost_centers(path)
-            builder.merge_values(rows)
-        else:
-            rows = _read_datev_kost(path)
-            # DATEV report text is CP1252-limited: when it merges over values
-            # from an earlier (Moss) file, a mere transliteration keeps the
-            # existing Unicode value; the same columns are later compared
-            # transliteration-aware against the database (datev_cp1252.md).
-            file_columns = sorted({c for r in rows for c in r if c != "number"})
-            cp1252_columns.update(file_columns)
-            builder.merge_values(rows, keep_existing_for_cp1252_equality=file_columns)
-        _LOGGER.info(
-            "%s: %d Kostenstellen aus %s (Quelle: %s)",
-            path.name,
-            len(rows),
-            path,
-            source,
+        _require_datev_kost(path)
+        rows = _kost_rows(path)
+        # A mere CP1252 transliteration keeps an existing Unicode value, both
+        # when merging files and when comparing with the database.
+        file_columns = sorted({c for r in rows for c in r if c != "number"})
+        cp1252_columns.update(file_columns)
+        builder.merge_values(rows, keep_existing_for_cp1252_equality=file_columns)
+        seens.append(
+            DatevSeen(
+                path.name,
+                wsjrdp2027.datev.datev_file_created_at(path),
+                frozenset(r["number"] for r in rows),
+            )
         )
+        _LOGGER.info("%s: %d Kostenstellen aus %s", path.name, len(rows), path)
 
     with ctx:
         ro_conn = ctx.hitobito_psycopg_connection(read_only=True)
@@ -328,53 +203,44 @@ def main(argv=None):
         planned = builder.plan(
             skip_update_for_cp1252_equality=sorted(cp1252_columns) or False
         )
-        # A CHANGED manager_name invalidates the person link (it may point at
-        # the previous manager): clear it, so that _link_manager_persons
-        # resolves it anew. This rule is general -- thanks to the
-        # column-granular plan, "manager_name present in the update" means
-        # exactly "manager_name changed"; an untouched name keeps the link,
-        # including manual corrections. (A DATEV file never sets manager_name,
-        # so it can never trigger this.)
-        for update in planned.updates:
-            if "manager_name" in update:
-                update["manager_person_id"] = None
+        seen_at_updates = sum(
+            count_datev_seen_at_updates(ro_conn, _TABLE_NAME, seen) for seen in seens
+        )
+        _log_plan_summary(planned, seen_at_updates)
 
-        _log_plan_summary(planned)
-
-        if not planned.inserts and not planned.updates:
+        if not planned.inserts and not planned.updates and not seen_at_updates:
             _LOGGER.info(
-                "Cost centers: nothing to write (%d untouched); skipping "
-                "write and manager linking.",
+                "Cost centers: nothing to write (%d untouched); skipping write.",
                 len(planned.untouched_keys),
             )
-            return
-
-        if ctx.dry_run:
+        elif ctx.dry_run:
             _LOGGER.info("[dry-run] Not applying the plan.")
-            return
-
-        # The plan summary above shows exactly what this approval applies.
-        ctx.require_approval_to_run_in_prod()
-        rw_conn = ctx.hitobito_psycopg_connection(read_only=False)
-        # Aware start time; the pg_table_* helpers turn it into
-        # Rails-compatible UTC-naive created_at/updated_at stamps via the
-        # session time zone.
-        inserted, updated = planned.apply(rw_conn, now=ctx.start_time)
-        _LOGGER.info(
-            "Cost centers: %d inserted, %d updated, %d untouched (identical).",
-            len(inserted),
-            len(updated),
-            len(planned.untouched_keys),
-        )
-        if ctx.parsed_args.no_link_managers:
-            _LOGGER.info("[--no-link-managers] Skipped manager person linking.")
         else:
-            _link_manager_persons(rw_conn)
-        if ctx.parsed_args.rollback_for_testing:
-            _LOGGER.warning(
-                "ROLLBACK (--rollback-for-testing given) - no changes committed"
+            # The plan summary above shows exactly what this approval applies.
+            ctx.require_approval_to_run_in_prod()
+            rw_conn = ctx.hitobito_psycopg_connection(read_only=False)
+            # Aware start time; the pg_table_* helpers turn it into
+            # Rails-compatible UTC-naive created_at/updated_at stamps via the
+            # session time zone.
+            inserted, updated = planned.apply(rw_conn, now=ctx.start_time)
+            seen_updated = sum(
+                apply_datev_seen_at(rw_conn, _TABLE_NAME, seen) for seen in seens
             )
-            rw_conn.rollback()
+            _LOGGER.info(
+                "Cost centers: %d inserted, %d updated, %d untouched (identical); "
+                "datev_seen_at moved forward on %d row(s).",
+                len(inserted),
+                len(updated),
+                len(planned.untouched_keys),
+                seen_updated,
+            )
+            if ctx.parsed_args.rollback_for_testing:
+                _LOGGER.warning(
+                    "ROLLBACK (--rollback-for-testing given) - no changes committed"
+                )
+                rw_conn.rollback()
+        for seen in seens:
+            log_numbers_not_in_file(ro_conn, _TABLE_NAME, seen, _LOGGER)
         # The commit happens implicitly when the `with ctx:` block exits
         # cleanly; an exception before that leaves the database untouched.
 

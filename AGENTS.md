@@ -187,7 +187,9 @@ re-exported names from `wsjrdp2027`.
   (`import_ledger_accounts.py`, `import_cost_centers.py`,
   `import_personal_accounts.py`) are idempotent plan/apply CLIs that
   log a plan preview before anything is written and support
-  `--dry-run` / `--rollback-for-testing`. When writing or migrating an
+  `--dry-run` / `--rollback-for-testing`; their sources and rules are in
+  [docs/importing_datev_account_data.md](docs/importing_datev_account_data.md).
+  When writing or migrating an
   import script, follow
   **[docs/writing_import_scripts.md](docs/writing_import_scripts.md)**
   (conventions, migration checklist, ...).

@@ -180,8 +180,9 @@ The largest extension. Key points:
   (`wsjrdp_ledger_accounts`), `WsjrdpPersonalAccount`
   (`wsjrdp_personal_accounts`, Debitoren/Kreditoren),
   `WsjrdpCostCenter` (`wsjrdp_cost_centers`), `WsjrdpSphere`
-  (`wsjrdp_spheres`) — filled/reconciled by the Python master-data
-  importers in `accounting_tools/`.
+  (`wsjrdp_spheres`) — filled from DATEV files by the Python master-data
+  importers in `accounting_tools/`; Moss records reach them only through
+  the app's Synchronisation.
 - **`WsjrdpNote`**, **`WsjrdpDocument`**, **`WsjrdpConfig`**:
   notes/documents/config.
 - **Money always in cents** (`*_cents`); EUR views via

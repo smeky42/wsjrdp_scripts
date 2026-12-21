@@ -270,21 +270,6 @@ def _parse_yyyymmdd(value: str | None) -> _datetime.date | None:
     return _datetime.date(int(s[0:4]), int(s[4:6]), int(s[6:8]))
 
 
-def _parse_erzeugt_am(value: str | None) -> _datetime.datetime | None:
-    """Header 'Erzeugt am', YYYYMMDDHHMMSSFFF (17 digits). Stored, not relied on."""
-    s = _cell(value)
-    if not s or len(s) < 14 or not s[:14].isdigit():
-        return None
-    return _datetime.datetime(  # noqa: DTZ001 -- naive, like DATEV's own timestamps
-        int(s[0:4]),
-        int(s[4:6]),
-        int(s[6:8]),
-        int(s[8:10]),
-        int(s[10:12]),
-        int(s[12:14]),
-    )
-
-
 def _parse_belegdatum(value: str | None, *, year: int) -> _datetime.date | None:
     """DTVF Belegdatum is TTMM (day, month); the year comes from the header
     (WJ-Beginn / fiscal_year -- our fiscal year is the calendar year)."""
@@ -485,7 +470,7 @@ def _parse_header(fields: list[str], *, source_file: str) -> _BatchHeader:
         else None,
         chart_of_accounts=f(26),
         currency=f(21) or "EUR",
-        datev_created_at=_parse_erzeugt_am(f(5)),
+        datev_created_at=wsjrdp2027.datev.parse_dtvf_created_at(f(5)),
         source_file=_pathlib.Path(source_file).name,
         file_sequence=int(m.group(1)) if m else None,
         header_raw={str(i + 1): v for i, v in enumerate(fields)},
