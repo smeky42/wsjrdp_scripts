@@ -40,7 +40,8 @@ scripts run against.
 
 1. **NEVER use, read, print or reference `config-prod.yml` in
    scripts.** That file contains production secrets. Never set the
-   environment variable `WSJRDP_SCRIPTS_CONFIG`.
+   environment variable `WSJRDP_SCRIPTS_CONFIG` or use the option
+   `--config`.
    The same applies to **every file in the directories
    `.wsjrdp_scripts_local_config/` and `~/.config/wsjrdp_scripts/`**,
    whatever its name: never read, print or search these files. Exclude
@@ -97,7 +98,8 @@ scripts run against.
 - Scripts carry the shebang `#!/usr/bin/env -S uv run` and are
   directly executable (`./tools/db_dump.py …`).
 - **Config selection via the environment variable**
-  `WSJRDP_SCRIPTS_CONFIG`: must not be used!
+  `WSJRDP_SCRIPTS_CONFIG` or the option `--config`: must not be used!
+- `config-*.worktree.yml` files are generated. Do not edit them.
 - `WSJRDP_SCRIPTS_START_TIME` overrides the "now" time outside of
   production (e.g. `export WSJRDP_SCRIPTS_START_TIME='2025-12-16
   20:00:00'`) — important so that due dates / installment computations
