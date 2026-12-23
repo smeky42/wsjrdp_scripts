@@ -176,6 +176,13 @@ class Test_find_config_file_paths:
     regular file and *local_overrides* is enabled.
     """
 
+    @pytest.fixture(autouse=True)
+    def home(self, tmp_path_factory, monkeypatch):
+        """Keep the real home directory out of the lookup."""
+        home = tmp_path_factory.mktemp("home")
+        monkeypatch.setenv("HOME", str(home))
+        return home
+
     @pytest.fixture
     def cfg_p(self, tmp_path):
         p = tmp_path / "config-example.yml"
@@ -319,6 +326,84 @@ class Test_find_config_file_paths:
             _touch(tmp_path / name)
         assert self._find(None, env={}) == [_pathlib.Path(n) for n in expected]
 
+    @pytest.mark.parametrize(
+        "existing, path, expected",
+        [
+            # main and override only in the local config directory
+            (
+                ["{dir}/c.yml", "{dir}/c.local.yml"],
+                "c.yml",
+                ["{dir}/c.yml", "{dir}/c.local.yml"],
+            ),
+            # main in the current directory, override in the local config directory
+            (["c.yml", "{dir}/c.local.yml"], "c.yml", ["c.yml", "{dir}/c.local.yml"]),
+            # main in the local config directory, override in the current directory
+            (["{dir}/c.yml", "c.local.yml"], "c.yml", ["{dir}/c.yml", "c.local.yml"]),
+            # the current directory wins
+            (
+                ["c.yml", "c.local.yml", "{dir}/c.yml", "{dir}/c.local.yml"],
+                "c.yml",
+                ["c.yml", "c.local.yml"],
+            ),
+            # a path with a directory part is not looked up
+            (["{dir}/c.yml", "{dir}/sub/c.yml"], "sub/c.yml", ["sub/c.yml"]),
+            # "./" makes it a path, for the main file and its override
+            (["{dir}/c.yml", "{dir}/c.local.yml"], "./c.yml", ["c.yml"]),
+            (["c.yml", "{dir}/c.local.yml"], "./c.yml", ["c.yml"]),
+            (["c.yml", "c.local.yml"], "./c.yml", ["c.yml", "c.local.yml"]),
+            # found nowhere -> the requested path
+            ([], "c.yml", ["c.yml"]),
+        ],
+    )
+    @pytest.mark.parametrize("via_env", [False, True])
+    def test_local_config_dir(
+        self, tmp_path, monkeypatch, existing, path, expected, via_env
+    ):
+        monkeypatch.chdir(tmp_path)
+        config_dir = ".wsjrdp_scripts_local_config"
+        for name in existing:
+            p = tmp_path / name.format(dir=config_dir)
+            p.parent.mkdir(parents=True, exist_ok=True)
+            _touch(p)
+        env = {"WSJRDP_SCRIPTS_CONFIG": path} if via_env else {}
+        assert self._find(None if via_env else path, env=env) == [
+            _pathlib.Path(name.format(dir=config_dir)) for name in expected
+        ]
+
+    @pytest.mark.parametrize(
+        "existing, expected",
+        [
+            # main and override only in the home config directory
+            (
+                ["{home}/c.yml", "{home}/c.local.yml"],
+                ["{home}/c.yml", "{home}/c.local.yml"],
+            ),
+            # the current directory wins, the override is looked up separately
+            (
+                ["c.yml", "{home}/c.yml", "{home}/c.local.yml"],
+                ["c.yml", "{home}/c.local.yml"],
+            ),
+            # the local config directory wins
+            (["{dir}/c.yml", "{home}/c.yml"], ["{dir}/c.yml"]),
+        ],
+    )
+    def test_home_config_dir(self, tmp_path, monkeypatch, home, existing, expected):
+        monkeypatch.chdir(tmp_path)
+
+        def resolve(name: str) -> _pathlib.Path:
+            return _pathlib.Path(
+                name.format(
+                    dir=".wsjrdp_scripts_local_config",
+                    home=home / ".config" / "wsjrdp_scripts",
+                )
+            )
+
+        for name in existing:
+            p = resolve(name)
+            p.parent.mkdir(parents=True, exist_ok=True)
+            _touch(p)
+        assert self._find("c.yml", env={}) == [resolve(name) for name in expected]
+
     def test_empty_env_var_is_degenerate_but_does_not_raise(self):
         # Empty WSJRDP_SCRIPTS_CONFIG keeps the historical ``is not None``
         # behaviour: "" -> Path("."); the name guard avoids a with_stem() crash.
@@ -389,6 +474,16 @@ class Test_from_file_local_override:
         _touch(tmp_path / "config-dev.local.yml", "")  # empty -> yaml.load None
         cfg = WsjRdpContextConfig.from_file(main)
         assert cfg.db_host == "main-db.example"
+
+    def test_polen_keys(self, tmp_path):
+        main = _touch(
+            tmp_path / "config-dev.yml",
+            _MAIN_CONFIG_YAML + "polen_url: polen.example\npolen_user: u1\n",
+        )
+        _touch(tmp_path / "config-dev.local.yml", "polen_pw: 1234\n")
+        cfg = WsjRdpContextConfig.from_file(main)
+        assert (cfg.polen_url, cfg.polen_user) == ("polen.example", "u1")
+        assert cfg.polen_pw == "1234"
 
     def test_env_param_selects_main_config_without_touching_os_environ(self, tmp_path):
         main = _touch(tmp_path / "config-int.yml", _MAIN_CONFIG_YAML)

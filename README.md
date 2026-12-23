@@ -5,7 +5,35 @@ Siehe auch [CONTRIBUTING.md](./CONTRIBUTING.md) mit Hinweisen zum Ausführen.
 ## Umgebungs-Variablen
 
 * `WSJRDP_SCRIPTS_CONFIG` - Die Konfigurations-Datei, die geladen werden soll (Default `config-dev.yml`).
+  Siehe [Konfigurations-Dateien](#konfigurations-dateien).
 * `WSJRDP_SCRIPTS_START_TIME` - Start-Zeit, wird nur außerhalb von Produktion verwendet (kein Default).
+
+## Konfigurations-Dateien
+
+Empfehlung: Eigene Konfigurations-Dateien in `~/.config/wsjrdp_scripts/`
+anlegen. Dort liegen Zugangsdaten außerhalb des Repositorys und gelten
+für alle Checkouts und Worktrees.
+
+* `config-prod.yml` - Zugangsdaten für Produktion.
+* `config-dev.local.yml` - Eigene Werte für die Entwicklung. Sie
+  überschreiben einzelne Werte aus `config-dev.yml`; nur die
+  abweichenden Schlüssel eintragen.
+
+```sh
+mkdir -p ~/.config/wsjrdp_scripts
+chmod 700 ~/.config/wsjrdp_scripts
+```
+
+Ein reiner Dateiname wird in dieser Reihenfolge gesucht, die erste
+gefundene Datei gilt:
+
+1. aktuelles Verzeichnis
+2. `.wsjrdp_scripts_local_config/`
+3. `~/.config/wsjrdp_scripts/`
+
+Die zugehörige `*.local.yml`-Datei wird unabhängig davon genauso
+gesucht. Ein Pfad mit Verzeichnis (auch `./config-test.yml`) wird genau
+so verwendet, ohne weitere Suche.
 
 ## Tools
 
