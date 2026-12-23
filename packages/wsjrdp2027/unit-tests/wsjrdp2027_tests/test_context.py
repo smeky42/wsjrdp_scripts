@@ -10,6 +10,7 @@ import pytest
 from wsjrdp2027._context import (
     WsjRdpContext,
     WsjRdpContextConfig,
+    _find_config_file_paths,
     _merge_dicts,
     get_thread_local_ctx,
     set_thread_local_ctx,
@@ -167,261 +168,164 @@ class Test_Context_Resources:
         assert outer.calls["close"] == 1
 
 
+@pytest.fixture
+def home_config_dir(tmp_path_factory, monkeypatch) -> _pathlib.Path:
+    """Keep the real home directory out of the lookup."""
+    home = tmp_path_factory.mktemp("home")
+    monkeypatch.setenv("HOME", str(home))
+    config_dir = home / ".config" / "wsjrdp_scripts"
+    config_dir.mkdir(parents=True)
+    return config_dir
+
+
+@pytest.mark.usefixtures("home_config_dir")
 class Test_find_config_file_paths:
-    """Tests for ``WsjRdpContextConfig._find_config_file_paths``.
-
-    The helper only *looks up* paths on the filesystem; it never reads the
-    files.  ``paths[0]`` is always the main config file (returned even when it
-    does not exist); a ``*.local`` sibling is appended only when it exists as a
-    regular file and *local_overrides* is enabled.
-    """
-
-    @pytest.fixture(autouse=True)
-    def home(self, tmp_path_factory, monkeypatch):
-        """Keep the real home directory out of the lookup."""
-        home = tmp_path_factory.mktemp("home")
-        monkeypatch.setenv("HOME", str(home))
-        return home
+    """The helper only looks up paths, it never reads the files."""
 
     @pytest.fixture
-    def cfg_p(self, tmp_path):
-        p = tmp_path / "config-example.yml"
-        p.write_text("", encoding="utf-8")
-        return p
-
-    @pytest.fixture
-    def cfg_local_p(self, tmp_path):
-        p = tmp_path / "config-example.local.yml"
-        p.write_text("", encoding="utf-8")
-        return p
-
-    _find = WsjRdpContextConfig._find_config_file_paths
-
-    # Each row: files to create under tmp_path; env mapping (values are file
-    # names resolved against tmp_path); the ``path`` argument (a file name ->
-    # tmp_path/<name>, or None); extra kwargs for ``_find``; and the expected
-    # returned paths (file names resolved against tmp_path).
-    @pytest.mark.parametrize(
-        "existing, env, path_arg, kwargs, expected",
-        [
-            # explicit path, no local sibling
-            (["config.yml"], {}, "config.yml", {}, ["config.yml"]),
-            # explicit path, local sibling present
-            (
-                ["config.yml", "config.local.yml"],
-                {},
-                "config.yml",
-                {},
-                ["config.yml", "config.local.yml"],
-            ),
-            # local present but local_overrides=False -> ignored
-            (
-                ["config.yml", "config.local.yml"],
-                {},
-                "config.yml",
-                {"local_overrides": False},
-                ["config.yml"],
-            ),
-            # non-default .yaml suffix -> .local.yaml
-            (
-                ["config.yaml", "config.local.yaml"],
-                {},
-                "config.yaml",
-                {},
-                ["config.yaml", "config.local.yaml"],
-            ),
-            # production config is treated like any other
-            (
-                ["config-prod.yml", "config-prod.local.yml"],
-                {},
-                "config-prod.yml",
-                {},
-                ["config-prod.yml", "config-prod.local.yml"],
-            ),
-            # main is already a *.local file -> no nested override
-            (
-                ["config.local.yml", "config.local.local.yml"],
-                {},
-                "config.local.yml",
-                {},
-                ["config.local.yml"],
-            ),
-            # main need not exist; it is still returned
-            ([], {}, "config-missing.yml", {}, ["config-missing.yml"]),
-            # local may exist even when main does not
-            (
-                ["config-missing.local.yml"],
-                {},
-                "config-missing.yml",
-                {},
-                ["config-missing.yml", "config-missing.local.yml"],
-            ),
-            # path=None -> resolved from env, local sibling present
-            (
-                ["config.yml", "config.local.yml"],
-                {"WSJRDP_SCRIPTS_CONFIG": "config.yml"},
-                None,
-                {},
-                ["config.yml", "config.local.yml"],
-            ),
-            # path=None -> resolved from env, no local sibling
-            (
-                ["config.yml"],
-                {"WSJRDP_SCRIPTS_CONFIG": "config.yml"},
-                None,
-                {},
-                ["config.yml"],
-            ),
-            # explicit path wins over env
-            (
-                ["config.yml", "other.yml"],
-                {"WSJRDP_SCRIPTS_CONFIG": "other.yml"},
-                "config.yml",
-                {},
-                ["config.yml"],
-            ),
-            # sibling is looked up in the main's own directory
-            (
-                ["sub/config.yml", "sub/config.local.yml", "config.local.yml"],
-                {},
-                "sub/config.yml",
-                {},
-                ["sub/config.yml", "sub/config.local.yml"],
-            ),
-        ],
-    )
-    def test_find_config_file_paths(
-        self, tmp_path, existing, env, path_arg, kwargs, expected
-    ):
-        for name in existing:
-            p = tmp_path / name
-            p.parent.mkdir(parents=True, exist_ok=True)
-            p.write_text("", encoding="utf-8")
-        path = None if path_arg is None else tmp_path / path_arg
-        env = {k: str(tmp_path / v) for k, v in env.items()}
-        assert self._find(path, env=env, **kwargs) == [
-            tmp_path / name for name in expected
-        ]
-
-    def test_path_may_be_a_str(self, cfg_p, cfg_local_p):
-        assert self._find(str(cfg_p), env={}) == [cfg_p, cfg_local_p]
-
-    @pytest.mark.parametrize(
-        "existing, expected",
-        [
-            # default -> cwd-relative config-dev.yml, no local sibling
-            (["config-dev.yml"], ["config-dev.yml"]),
-            # default -> config-dev.yml plus its local sibling
-            (
-                ["config-dev.yml", "config-dev.local.yml"],
-                ["config-dev.yml", "config-dev.local.yml"],
-            ),
-        ],
-    )
-    def test_default_relative_config_dev_yml(
-        self, tmp_path, monkeypatch, existing, expected
-    ):
+    def resolve(self, tmp_path, monkeypatch, home_config_dir):
+        """Work in *tmp_path* and replace the short names of the config
+        directories: ``H/`` is the home one, ``L/`` the local one."""
         monkeypatch.chdir(tmp_path)
-        for name in existing:
-            _touch(tmp_path / name)
-        assert self._find(None, env={}) == [_pathlib.Path(n) for n in expected]
+
+        def resolve(name: str) -> _pathlib.Path:
+            if name.startswith("H/"):
+                return home_config_dir / name[2:]
+            if name.startswith("L/"):
+                return _pathlib.Path(".wsjrdp_scripts_local_config") / name[2:]
+            return _pathlib.Path(name)
+
+        return resolve
+
+    @pytest.fixture
+    def create(self, resolve):
+        def create(names):
+            for name in names:
+                p = resolve(name)
+                p.parent.mkdir(parents=True, exist_ok=True)
+                _touch(p)
+
+        return create
 
     @pytest.mark.parametrize(
         "existing, path, expected",
         [
-            # main and override only in the local config directory
+            (["d/c.yml"], "d/c.yml", ["d/c.yml"]),
             (
-                ["{dir}/c.yml", "{dir}/c.local.yml"],
-                "c.yml",
-                ["{dir}/c.yml", "{dir}/c.local.yml"],
+                ["d/c.yml", "d/c.local.yml", "d/c.worktree.yml"],
+                "d/c.yml",
+                ["d/c.yml", "d/c.worktree.yml", "d/c.local.yml"],
             ),
-            # main in the current directory, override in the local config directory
-            (["c.yml", "{dir}/c.local.yml"], "c.yml", ["c.yml", "{dir}/c.local.yml"]),
-            # main in the local config directory, override in the current directory
-            (["{dir}/c.yml", "c.local.yml"], "c.yml", ["{dir}/c.yml", "c.local.yml"]),
-            # the current directory wins
+            # other suffix
             (
-                ["c.yml", "c.local.yml", "{dir}/c.yml", "{dir}/c.local.yml"],
-                "c.yml",
-                ["c.yml", "c.local.yml"],
+                ["d/c.yaml", "d/c.local.yaml"],
+                "d/c.yaml",
+                ["d/c.yaml", "d/c.local.yaml"],
             ),
-            # a path with a directory part is not looked up
-            (["{dir}/c.yml", "{dir}/sub/c.yml"], "sub/c.yml", ["sub/c.yml"]),
-            # "./" makes it a path, for the main file and its override
-            (["{dir}/c.yml", "{dir}/c.local.yml"], "./c.yml", ["c.yml"]),
-            (["c.yml", "{dir}/c.local.yml"], "./c.yml", ["c.yml"]),
+            # an override file has no overrides of its own
+            (
+                ["d/c.local.yml", "d/c.local.local.yml"],
+                "d/c.local.yml",
+                ["d/c.local.yml"],
+            ),
+            (
+                ["d/c.worktree.yml", "d/c.worktree.local.yml"],
+                "d/c.worktree.yml",
+                ["d/c.worktree.yml"],
+            ),
+            # no other directory is searched
+            (
+                ["d/c.yml", "c.local.yml", "H/c.yml", "H/c.local.yml", "L/c.local.yml"],
+                "d/c.yml",
+                ["d/c.yml"],
+            ),
+            # "./" makes it a path
+            (["c.yml", "H/c.yml", "L/c.local.yml"], "./c.yml", ["c.yml"]),
             (["c.yml", "c.local.yml"], "./c.yml", ["c.yml", "c.local.yml"]),
-            # found nowhere -> the requested path
-            ([], "c.yml", ["c.yml"]),
         ],
     )
-    @pytest.mark.parametrize("via_env", [False, True])
-    def test_local_config_dir(
-        self, tmp_path, monkeypatch, existing, path, expected, via_env
-    ):
-        monkeypatch.chdir(tmp_path)
-        config_dir = ".wsjrdp_scripts_local_config"
-        for name in existing:
-            p = tmp_path / name.format(dir=config_dir)
-            p.parent.mkdir(parents=True, exist_ok=True)
-            _touch(p)
-        env = {"WSJRDP_SCRIPTS_CONFIG": path} if via_env else {}
-        assert self._find(None if via_env else path, env=env) == [
-            _pathlib.Path(name.format(dir=config_dir)) for name in expected
-        ]
+    def test_path_with_directory(self, create, resolve, existing, path, expected):
+        create(existing)
+        assert _find_config_file_paths(path) == [resolve(n) for n in expected]
 
     @pytest.mark.parametrize(
         "existing, expected",
         [
-            # main and override only in the home config directory
+            (["c.yml"], ["c.yml"]),
+            (["H/c.yml"], ["H/c.yml"]),
+            (["L/c.yml"], ["L/c.yml"]),
+            (["c.yml", "L/c.yml", "H/c.yml"], ["H/c.yml", "L/c.yml", "c.yml"]),
+            # the main file and the overrides can be in different directories
+            (["c.yml", "H/c.local.yml"], ["c.yml", "H/c.local.yml"]),
+            (["H/c.yml", "c.worktree.yml"], ["H/c.yml", "c.worktree.yml"]),
+            # the kind of the file comes before the directory
             (
-                ["{home}/c.yml", "{home}/c.local.yml"],
-                ["{home}/c.yml", "{home}/c.local.yml"],
+                [
+                    f"{directory}c{suffix}.yml"
+                    for directory in ("", "L/", "H/")
+                    for suffix in (".local", ".worktree", "")
+                ],
+                [
+                    f"{directory}c{suffix}.yml"
+                    for suffix in ("", ".worktree", ".local")
+                    for directory in ("H/", "L/", "")
+                ],
             ),
-            # the current directory wins, the override is looked up separately
-            (
-                ["c.yml", "{home}/c.yml", "{home}/c.local.yml"],
-                ["c.yml", "{home}/c.local.yml"],
-            ),
-            # the local config directory wins
-            (["{dir}/c.yml", "{home}/c.yml"], ["{dir}/c.yml"]),
         ],
     )
-    def test_home_config_dir(self, tmp_path, monkeypatch, home, existing, expected):
-        monkeypatch.chdir(tmp_path)
+    def test_bare_name(self, create, resolve, existing, expected):
+        create(existing)
+        assert _find_config_file_paths("c.yml") == [resolve(n) for n in expected]
 
-        def resolve(name: str) -> _pathlib.Path:
-            return _pathlib.Path(
-                name.format(
-                    dir=".wsjrdp_scripts_local_config",
-                    home=home / ".config" / "wsjrdp_scripts",
-                )
-            )
+    @pytest.mark.parametrize("path", ["c.yml", "./c.yml", "d/c.yml"])
+    def test_main_file_is_required(self, create, path):
+        create(["c.local.yml", "c.worktree.yml", "H/c.local.yml", "d/c.local.yml"])
+        with pytest.raises(FileNotFoundError, match="c.yml not found"):
+            _find_config_file_paths(path)
 
-        for name in existing:
-            p = resolve(name)
-            p.parent.mkdir(parents=True, exist_ok=True)
-            _touch(p)
-        assert self._find("c.yml", env={}) == [resolve(name) for name in expected]
-
-    def test_empty_env_var_is_degenerate_but_does_not_raise(self):
-        # Empty WSJRDP_SCRIPTS_CONFIG keeps the historical ``is not None``
-        # behaviour: "" -> Path("."); the name guard avoids a with_stem() crash.
-        assert self._find(None, env={"WSJRDP_SCRIPTS_CONFIG": ""}) == [
-            _pathlib.Path(".")
+    def test_searched_files_are_logged_in_order(self, create, resolve, caplog):
+        caplog.set_level(logging.INFO)
+        create(["c.yml", "H/c.local.yml"])
+        _find_config_file_paths("c.yml")
+        assert [line.split() for line in caplog.messages[0].splitlines()[1:]] == [
+            [*status.split(), str(resolve(name))]
+            for status, name in [
+                ("not found", "H/c.yml"),
+                ("not found", "L/c.yml"),
+                ("read", "c.yml"),
+                ("not found", "H/c.worktree.yml"),
+                ("not found", "L/c.worktree.yml"),
+                ("not found", "c.worktree.yml"),
+                ("read", "H/c.local.yml"),
+                ("not found", "L/c.local.yml"),
+                ("not found", "c.local.yml"),
+            ]
         ]
 
-    def test_local_that_is_a_directory_is_ignored(self, cfg_p, tmp_path):
-        (tmp_path / f"{cfg_p.stem}.local.yml").mkdir()  # a dir, not a file
-        assert self._find(cfg_p, env={}) == [cfg_p]
+    @pytest.mark.parametrize("path", ["c.yml", "./c.yml"])
+    def test_local_overrides_false(self, create, resolve, path):
+        create(["c.yml", "c.worktree.yml", "c.local.yml", "H/c.local.yml"])
+        assert _find_config_file_paths(path, local_overrides=False) == [
+            resolve("c.yml")
+        ]
 
-    def test_local_that_is_a_dangling_symlink_is_ignored(self, cfg_p, tmp_path):
-        link = tmp_path / f"{cfg_p.stem}.local.yml"
+    def test_absolute_path_object(self, tmp_path):
+        main = _touch(tmp_path / "c.yml")
+        local = _touch(tmp_path / "c.local.yml")
+        assert _find_config_file_paths(main) == [main, local]
+
+    def test_override_that_is_a_directory_is_ignored(self, tmp_path):
+        main = _touch(tmp_path / "c.yml")
+        (tmp_path / "c.local.yml").mkdir()
+        assert _find_config_file_paths(main) == [main]
+
+    def test_override_that_is_a_dangling_symlink_is_ignored(self, tmp_path):
+        main = _touch(tmp_path / "c.yml")
         try:
-            link.symlink_to(tmp_path / "does-not-exist.yml")
-        except Exception:
+            (tmp_path / "c.local.yml").symlink_to(tmp_path / "does-not-exist.yml")
+        except OSError:
             pytest.skip("symlinks not supported on this platform")
-        assert self._find(cfg_p, env={}) == [cfg_p]
+        assert _find_config_file_paths(main) == [main]
 
 
 _MAIN_CONFIG_YAML = """\
@@ -452,14 +356,12 @@ class Test_from_file_local_override:
         assert cfg.db_name == "localdb"  # override wins
         assert cfg.geo_api_key == "LOCAL-KEY"  # added by override
         assert cfg.db_username == "u"  # base-only key preserved
-        assert "Read config override file" in caplog.text
 
     def test_no_override_file_leaves_base_untouched(self, tmp_path, caplog):
         main = _touch(tmp_path / "config-dev.yml", _MAIN_CONFIG_YAML)
         caplog.set_level(logging.INFO)
         cfg = WsjRdpContextConfig.from_file(main)
         assert cfg.db_host == "main-db.example"
-        assert "Read config override file" not in caplog.text
 
     def test_local_overrides_false_skips_override(self, tmp_path, caplog):
         main = _touch(tmp_path / "config-dev.yml", _MAIN_CONFIG_YAML)
@@ -467,7 +369,6 @@ class Test_from_file_local_override:
         caplog.set_level(logging.INFO)
         cfg = WsjRdpContextConfig.from_file(main, local_overrides=False)
         assert cfg.db_host == "main-db.example"  # override ignored
-        assert "Read config override file" not in caplog.text
 
     def test_empty_override_file_is_ignored(self, tmp_path):
         main = _touch(tmp_path / "config-dev.yml", _MAIN_CONFIG_YAML)
@@ -491,6 +392,196 @@ class Test_from_file_local_override:
         assert cfg.db_host == "main-db.example"
 
 
+@pytest.mark.usefixtures("home_config_dir")
+class Test_config_list:
+    @pytest.fixture(autouse=True)
+    def configs(self, tmp_path, monkeypatch):
+        monkeypatch.chdir(tmp_path)
+        monkeypatch.delenv("WSJRDP_SCRIPTS_CONFIG", raising=False)
+        monkeypatch.delenv("WSJRDP_SCRIPTS_CONFIG_DIR", raising=False)
+        _touch(tmp_path / "config-dev.yml", _MAIN_CONFIG_YAML)
+        _touch(tmp_path / "config-dev.local.yml", "db_host: dev-local\ndb_port: 1\n")
+        (tmp_path / "d").mkdir()
+        _touch(tmp_path / "d" / "x.yml", "db_host: x\ndb_name: x\n")
+        _touch(tmp_path / "d" / "x.local.yml", "db_name: x-local\n")
+
+    @staticmethod
+    def _db(config: WsjRdpContextConfig):
+        return (config.db_host, config.db_port, config.db_name)
+
+    @staticmethod
+    def _ctx(*args, config=None) -> WsjRdpContext:
+        return WsjRdpContext(config, setup_logging=False, argv=["app", *args])
+
+    def test_later_entry_wins_after_the_overrides_of_each_entry(self):
+        env = {"WSJRDP_SCRIPTS_CONFIG": "config-dev.yml:d/x.yml"}
+        config = WsjRdpContextConfig.from_file(env=env)
+        assert self._db(config) == ("x", 1, "x-local")
+
+    def test_order_of_the_entries_matters(self):
+        config = WsjRdpContextConfig.from_file(["d/x.yml", "config-dev.yml"])
+        assert self._db(config) == ("dev-local", 1, "maindb")
+
+    def test_missing_entry_fails(self):
+        with pytest.raises(FileNotFoundError):
+            WsjRdpContextConfig.from_file(["config-dev.yml", "config-missing.yml"])
+
+    @pytest.mark.parametrize("value", ["", ":", "config-dev.yml:", ":config-dev.yml"])
+    def test_empty_entry_fails(self, value):
+        with pytest.raises(ValueError, match="Empty config file name"):
+            WsjRdpContextConfig.from_file(env={"WSJRDP_SCRIPTS_CONFIG": value})
+
+    @pytest.mark.parametrize(
+        "prod_yaml, entries, expected",
+        [
+            ("", ["config-dev.yml"], False),
+            ("", ["config-dev.yml", "config-prod.yml"], True),
+            ("", ["config-prod.yml", "config-dev.yml"], True),
+            ("is_production: false", ["config-prod.yml"], False),
+            ("is_production: null", ["config-prod.yml"], True),
+        ],
+    )
+    def test_production_file_name_counts_at_any_position(
+        self, tmp_path, prod_yaml, entries, expected
+    ):
+        _touch(tmp_path / "config-prod.yml", _MAIN_CONFIG_YAML + prod_yaml)
+        assert WsjRdpContextConfig.from_file(entries).is_production is expected
+
+    @pytest.mark.parametrize("value", ["false", "null"])
+    @pytest.mark.parametrize("override", ["a.local.yml", "b.yml"])
+    def test_is_production_cannot_be_undone(self, tmp_path, caplog, value, override):
+        _touch(tmp_path / "a.yml", _MAIN_CONFIG_YAML + "is_production: true\n")
+        _touch(tmp_path / "b.yml", "db_name: b\n")
+        _touch(tmp_path / override, f"is_production: {value}\n")
+        config = WsjRdpContextConfig.from_file(["a.yml", "b.yml"])
+        assert config.is_production is True
+        assert "Ignore is_production" in caplog.text
+
+    @pytest.mark.parametrize("prod_yaml", ["", "is_production: true\n"])
+    def test_consistent_production_configs_give_no_warning(
+        self, tmp_path, caplog, prod_yaml
+    ):
+        _touch(tmp_path / "a.yml", _MAIN_CONFIG_YAML + "is_production: true\n")
+        _touch(tmp_path / "a.local.yml", "is_production: true\n")
+        _touch(tmp_path / "config-prod.yml", "db_name: p\n" + prod_yaml)
+        _touch(tmp_path / "b.yml", "db_name: b\n")
+        caplog.set_level(logging.WARNING)
+        for entries in (
+            ["a.yml", "config-prod.yml", "b.yml"],
+            ["b.yml", "config-prod.yml", "a.yml"],
+        ):
+            assert WsjRdpContextConfig.from_file(entries).is_production is True
+        assert caplog.messages == []
+
+    def test_config_dir_replaces_the_current_directory(self, tmp_path, monkeypatch):
+        other = tmp_path / "other"
+        local_config = other / ".wsjrdp_scripts_local_config"
+        local_config.mkdir(parents=True)
+        _touch(other / "config-dev.yml", _MAIN_CONFIG_YAML + "db_name: other\n")
+        _touch(local_config / "config-dev.local.yml", "db_port: 2\n")
+        monkeypatch.setenv("WSJRDP_SCRIPTS_CONFIG_DIR", str(other))
+        assert self._db(self._ctx().config) == ("main-db.example", 2, "other")
+
+    @pytest.mark.parametrize("entry", ["./config-dev.yml", "d/../config-dev.yml"])
+    def test_config_dir_does_not_apply_to_a_path(self, tmp_path, entry):
+        env = {"WSJRDP_SCRIPTS_CONFIG_DIR": str(tmp_path / "d")}
+        config = WsjRdpContextConfig.from_file(entry, env=env)
+        assert self._db(config) == ("dev-local", 1, "maindb")
+
+    def test_empty_config_dir_is_the_current_directory(self):
+        config = WsjRdpContextConfig.from_file(env={"WSJRDP_SCRIPTS_CONFIG_DIR": ""})
+        assert self._db(config) == ("dev-local", 1, "maindb")
+
+    def test_production_file_name_cannot_be_undone(self, tmp_path):
+        _touch(tmp_path / "config-prod.yml", "db_name: p\n")
+        _touch(tmp_path / "b.yml", "is_production: false\n")
+        entries = ["config-dev.yml", "config-prod.yml", "b.yml"]
+        assert WsjRdpContextConfig.from_file(entries).is_production is True
+
+    def test_null_deletes_a_value_of_an_earlier_entry(self, tmp_path):
+        _touch(tmp_path / "a.yml", _MAIN_CONFIG_YAML + "geo_api_key: k\n")
+        _touch(tmp_path / "b.yml", "geo_api_key: null\n")
+        assert WsjRdpContextConfig.from_file(["a.yml"]).geo_api_key == "k"
+        assert WsjRdpContextConfig.from_file(["a.yml", "b.yml"]).geo_api_key == ""
+
+    def test_mail_accounts_inherit_the_smtp_server_and_port(self, tmp_path):
+        _touch(
+            tmp_path / "a.yml",
+            _MAIN_CONFIG_YAML + "smtp_username: global\n"
+            "mail_accounts:\n"
+            "  none@example.org: {}\n"
+            "  server@example.org: {smtp_server: own}\n"
+            "  port@example.org: {smtp_port: 1}\n"
+            "  both@example.org: {smtp_server: own, smtp_port: 1}\n"
+            "  reset@example.org: {smtp_server: own, smtp_port: 1}\n",
+        )
+        _touch(
+            tmp_path / "a.worktree.yml",
+            "smtp_port: 2\n"
+            "mail_accounts: {reset@example.org: {smtp_server: null, smtp_port: null}}\n",
+        )
+        accounts = WsjRdpContextConfig.from_file("a.yml").mail_accounts
+        assert {
+            name.partition("@")[0]: (a.smtp_server, a.smtp_port, a.smtp_username)
+            for name, a in accounts.items()
+            if name
+        } == {
+            "none": ("smtp.example", 2, ""),
+            "server": ("own", 2, ""),
+            "port": ("smtp.example", 1, ""),
+            "both": ("own", 1, ""),
+            "reset": ("smtp.example", 2, ""),
+        }
+
+    def test_mail_accounts_inherit_the_imap_server_and_port(self, tmp_path):
+        _touch(
+            tmp_path / "a.yml",
+            _MAIN_CONFIG_YAML + "imap_server: imap.example\n"
+            "imap_port: 143\n"
+            "mail_accounts:\n"
+            "  none@example.org: {}\n"
+            "  login@example.org: {imap_username: u, imap_password: p}\n"
+            "  server@example.org: {imap_server: own}\n"
+            "  port@example.org: {imap_port: 993}\n",
+        )
+        config = WsjRdpContextConfig.from_file("a.yml")
+        assert (config.imap_server, config.imap_port) == ("imap.example", 143)
+        assert {
+            name.partition("@")[0]: (a.imap_server, a.imap_port, a.has_imap)
+            for name, a in config.mail_accounts.items()
+        } == {
+            "": ("imap.example", 143, False),
+            "none": ("imap.example", 143, False),
+            "login": ("imap.example", 143, True),
+            "server": ("own", 143, False),
+            "port": ("imap.example", 993, False),
+        }
+
+    def test_mail_accounts_have_no_imap_without_a_server(self, tmp_path):
+        _touch(
+            tmp_path / "a.yml",
+            _MAIN_CONFIG_YAML + "mail_accounts:\n"
+            "  login@example.org: {imap_username: u, imap_password: p}\n",
+        )
+        config = WsjRdpContextConfig.from_file("a.yml")
+        assert (config.imap_server, config.imap_port) == ("", 0)
+        assert not config.mail_accounts["login@example.org"].has_imap
+
+    def test_command_line_option_can_be_repeated(self):
+        ctx = self._ctx("--config=config-dev.yml", "--config=d/x.yml")
+        assert self._db(ctx.config) == ("x", 1, "x-local")
+
+    def test_command_line_option_replaces_the_env_variable(self, monkeypatch):
+        monkeypatch.setenv("WSJRDP_SCRIPTS_CONFIG", "config-dev.yml:d/x.yml")
+        assert self._db(self._ctx().config) == ("x", 1, "x-local")
+        ctx = self._ctx("--config=config-dev.yml")
+        assert self._db(ctx.config) == ("dev-local", 1, "maindb")
+
+    def test_command_line_option_is_refused_if_the_script_sets_the_config(self):
+        with pytest.raises(ValueError, match="do not use --config"):
+            self._ctx("--config=d/x.yml", config="config-dev.yml")
+
+
 class Test_merge_dicts:
     @pytest.mark.parametrize(
         "base, override, expected",
@@ -511,6 +602,10 @@ class Test_merge_dicts:
             ({"a": 5}, {"a": {"x": 1}}, {"a": {"x": 1}}),
             # lists replace, not concatenate
             ({"a": [1, 2]}, {"a": [3]}, {"a": [3]}),
+            # None deletes, also in nested dicts and if there is nothing to delete
+            ({"a": 1, "b": 2}, {"a": None, "c": None}, {"b": 2}),
+            ({"a": {"x": 1, "y": 2}}, {"a": {"x": None}}, {"a": {"y": 2}}),
+            ({}, {"a": {"x": None, "y": 1}}, {"a": {"y": 1}}),
             # empty override leaves base unchanged
             ({"a": 1}, {}, {"a": 1}),
         ],

@@ -4,8 +4,12 @@ Siehe auch [CONTRIBUTING.md](./CONTRIBUTING.md) mit Hinweisen zum Ausführen.
 
 ## Umgebungs-Variablen
 
-* `WSJRDP_SCRIPTS_CONFIG` - Die Konfigurations-Datei, die geladen werden soll (Default `config-dev.yml`).
+* `WSJRDP_SCRIPTS_CONFIG` - Die Konfigurations-Dateien, die geladen werden sollen, getrennt durch `:`
+  (Default `config-dev.yml`). Die Option `--config` ersetzt diesen Wert.
   Siehe [Konfigurations-Dateien](#konfigurations-dateien).
+* `WSJRDP_SCRIPTS_CONFIG_DIR` - Verzeichnis, in dem Konfigurations-Dateien statt im aktuellen
+  Verzeichnis gesucht werden (kein Default). Pfade mit Verzeichnis gelten weiterhin ab dem
+  aktuellen Verzeichnis.
 * `WSJRDP_SCRIPTS_START_TIME` - Start-Zeit, wird nur außerhalb von Produktion verwendet (kein Default).
 
 ## Konfigurations-Dateien
@@ -24,16 +28,40 @@ mkdir -p ~/.config/wsjrdp_scripts
 chmod 700 ~/.config/wsjrdp_scripts
 ```
 
-Ein reiner Dateiname wird in dieser Reihenfolge gesucht, die erste
-gefundene Datei gilt:
+Mehrere Dateien sind möglich, eine spätere überschreibt einzelne Werte
+der vorherigen:
 
-1. aktuelles Verzeichnis
+```sh
+uv run tools/db_dump.py --config=config-dev.yml --config=andere/config-test.yml
+```
+
+Bei einem reinen Dateinamen gelten alle Dateien, die in diesen
+Verzeichnissen liegen. Eine spätere überschreibt die vorherigen:
+
+1. `~/.config/wsjrdp_scripts/`
 2. `.wsjrdp_scripts_local_config/`
-3. `~/.config/wsjrdp_scripts/`
+3. aktuelles Verzeichnis
 
-Die zugehörige `*.local.yml`-Datei wird unabhängig davon genauso
-gesucht. Ein Pfad mit Verzeichnis (auch `./config-test.yml`) wird genau
-so verwendet, ohne weitere Suche.
+Ist `WSJRDP_SCRIPTS_CONFIG_DIR` gesetzt, ersetzt es bei 2. und 3. das
+aktuelle Verzeichnis.
+
+Danach folgen auf dieselbe Weise die passenden `*.worktree.yml`-Dateien
+und zuletzt die `*.local.yml`-Dateien.
+
+Ein Pfad mit Verzeichnis (auch `./config-test.yml`) wird genau so
+verwendet, ohne weitere Suche. Es gelten nur die `*.worktree.yml`- und
+die `*.local.yml`-Datei daneben.
+
+Der Wert `null` löscht einen vorherigen Wert. Nur `is_production: true`
+lässt sich nicht mehr ändern oder löschen. Jedes Skript gibt am Anfang
+aus, welche Dateien es gesucht und gelesen hat.
+
+Einträge in `mail_accounts` ohne `smtp_server`, `smtp_port`,
+`imap_server` oder `imap_port` übernehmen den jeweiligen Wert der
+obersten Ebene. Benutzername und Passwort werden nicht übernommen.
+
+`*.worktree.yml`-Dateien werden automatisch erzeugt, z.B. mit den Ports
+eines Worktrees. Eigene Werte gehören in die `*.local.yml`-Datei.
 
 ## Tools
 

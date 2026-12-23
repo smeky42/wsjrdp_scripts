@@ -52,11 +52,11 @@ __all__ = [
 
 _LOGGER = _logging.getLogger(__name__)
 
-# Searched in this order, after the current directory.
-_CONFIG_DIRS = (
-    _pathlib.Path(".wsjrdp_scripts_local_config"),
-    _pathlib.Path("~/.config/wsjrdp_scripts"),
-)
+_CONFIG_ENV_NAME = "WSJRDP_SCRIPTS_CONFIG"
+_CONFIG_DIR_ENV_NAME = "WSJRDP_SCRIPTS_CONFIG_DIR"
+
+# A later override wins.
+_CONFIG_OVERRIDE_SUFFIXES = (".worktree", ".local")
 
 # The config keys of the per-purpose Hitobito API tokens:
 # ``hitobito_api_token_<purpose>`` (see WsjRdpContext.get_hitobito_api_token).
@@ -85,6 +85,9 @@ class WsjRdpContextConfig:
     smtp_port: int = 0
     smtp_username: str = ""
     smtp_password: str = ""
+
+    imap_server: str = ""
+    imap_port: int = 0
 
     mail_accounts: dict[str, _mail_config.WsjRdpMailConfig] = _dataclasses.field(
         default_factory=dict
@@ -130,43 +133,45 @@ class WsjRdpContextConfig:
     @classmethod
     def from_file(
         cls,
-        path: str | _pathlib.Path | None = None,
+        path: str
+        | _pathlib.Path
+        | _collections_abc.Iterable[str | _pathlib.Path]
+        | None = None,
         *,
         env: _collections_abc.Mapping[str, str] | None = None,
         local_overrides: bool = True,
     ) -> _typing.Self:
-        import yaml as _yaml
+        """Load the config from one or more config files.
 
+        *path* is one entry or a list of entries.  Without *path*, the
+        entries come from ``env['WSJRDP_SCRIPTS_CONFIG']`` (separated by
+        ``:``, *env* defaults to :data:`os.environ`), else the only entry is
+        ``config-dev.yml``.  Each entry is loaded with its override files,
+        then a later entry overrides the earlier ones.  The value ``null``
+        deletes an earlier value.  No file can undo ``is_production: true``.
+
+        Bare file names are searched in ``env['WSJRDP_SCRIPTS_CONFIG_DIR']``
+        instead of the current directory, if it is set.
+
+        ``local_overrides=False`` ignores the ``.worktree`` and ``.local``
+        files.
+        """
         from . import _mail_config
 
-        paths = cls._find_config_file_paths(
-            path, env=env, local_overrides=local_overrides
-        )
-        path = paths[0]
-        _LOGGER.info("[config] Read config file %s", path)
-        with open(path, "r", encoding="utf-8") as f:
-            config = _yaml.load(f, Loader=_yaml.FullLoader)
-        # Merge any override files (paths[1:]) on top of the base config.
-        for override_path in paths[1:]:
-            _LOGGER.info("[config] Read config override file %s", override_path)
-            with open(override_path, "r", encoding="utf-8") as f:
-                override = _yaml.load(f, Loader=_yaml.FullLoader)
-            if override:
-                _merge_dicts(config, override)
+        if env is None:
+            env = _os.environ
+        config_dir = _pathlib.Path(env.get(_CONFIG_DIR_ENV_NAME, ".")).expanduser()
+        config: dict[str, _typing.Any] = {}
+        for entry in _config_entries(path, env=env):
+            for source, content in _load_config_entry(
+                entry, config_dir=config_dir, local_overrides=local_overrides
+            ):
+                _merge_config(config, content, source=source)
 
-        kwargs: dict[str, str | _typing.Any] = {}
+        kwargs: dict[str, _typing.Any] = {}
 
-        is_production = config.get("is_production")
-        if is_production is None:
-            is_production = path.name in ("config.yml", "config-prod.yml")
-            _LOGGER.debug(
-                "[config] assume is_production=%s based on filename %s %s",
-                is_production,
-                path.name,
-                "(is_production not present in config)",
-            )
-        else:
-            _LOGGER.info("[config] use is_production=%s (from %s)", is_production, path)
+        is_production = bool(config.get("is_production"))
+        _LOGGER.info("[config] use is_production=%s", is_production)
 
         use_ssh_tunnel = _to_bool(
             "use_ssh_tunnel", config.get("use_ssh_tunnel", "true")
@@ -183,10 +188,15 @@ class WsjRdpContextConfig:
                 ssh_username=ssh_username,
                 ssh_private_key=ssh_private_key,
             )
+        mail_servers: dict[str, _typing.Any] = {
+            "smtp_server": config["smtp_server"],
+            "smtp_port": config["smtp_port"],
+            "imap_server": config.get("imap_server", ""),
+            "imap_port": config.get("imap_port", 0),
+        }
         mail_accounts: dict[str, _mail_config.WsjRdpMailConfig] = {
             "": _mail_config.WsjRdpMailConfig(
-                smtp_server=config["smtp_server"],
-                smtp_port=config["smtp_port"],
+                **mail_servers,
                 smtp_username=str(config.get("smtp_username", "")),
                 smtp_password=str(config.get("smtp_password", "")),
                 email_from="anmeldung@worldscoutjamboree.de",
@@ -195,22 +205,23 @@ class WsjRdpContextConfig:
         if (mail_accounts_config := config.get("mail_accounts")) is not None:
             mail_accounts.update(
                 {
-                    k: _mail_config.WsjRdpMailConfig(**{"email_from": k, **v})
+                    k: _mail_config.WsjRdpMailConfig(
+                        **{"email_from": k, **mail_servers, **v}
+                    )
                     for k, v in mail_accounts_config.items()
                 }
             )
         self = cls(
             is_production=is_production,
             use_ssh_tunnel=use_ssh_tunnel,
-            # PostgreSQL-Datenbank-Einstellungen
+            # PostgreSQL-Database-Configuration
             db_host=config["db_host"],
             db_port=config["db_port"],
             db_username=config["db_username"],
             db_password=config["db_password"],
             db_name=config["db_name"],
-            # SMTP-Einstellungen
-            smtp_server=config["smtp_server"],
-            smtp_port=config["smtp_port"],
+            # SMTP- and IMAP-Configuration
+            **mail_servers,
             smtp_username=str(config.get("smtp_username", "")),
             smtp_password=str(config.get("smtp_password", "")),
             geo_api_key=str(config.get("geo_api_key", "")),
@@ -240,66 +251,9 @@ class WsjRdpContextConfig:
             datev_beraternummer=config.get("datev_beraternummer"),
             datev_mandantennummer=config.get("datev_mandantennummer"),
             hitobito_time_zone=config.get("hitobito_time_zone", "Europe/Zurich"),
-            **kwargs,  # type: ignore
+            **kwargs,
         )
         return self
-
-    @classmethod
-    def _find_config_file_paths(
-        cls,
-        path: str | _pathlib.Path | None = None,
-        *,
-        env: _collections_abc.Mapping[str, str] | None = None,
-        local_overrides: bool = True,
-    ) -> list[_pathlib.Path]:
-        """Resolve the config file path(s) to load, *without* reading them.
-
-        Returns a non-empty ``list`` of :class:`pathlib.Path`.  ``paths[0]`` is
-        the *main* config file that :meth:`from_file` would read: an explicit
-        *path*, else ``env['WSJRDP_SCRIPTS_CONFIG']`` (*env* defaults to
-        :data:`os.environ`), else ``config-dev.yml``.  It is returned
-        even if it does not exist on disk.
-
-        A bare file name (no directory part) is looked up in the current
-        directory first, then in ``.wsjrdp_scripts_local_config/`` below it,
-        then in ``~/.config/wsjrdp_scripts/``.
-        This applies to the main file and to its override file separately.
-        The string ``./config.yml`` has a directory part, but
-        ``Path("./config.yml")`` does not: :mod:`pathlib` drops the ``./``.
-
-        When *local_overrides* is true (the default) and a sibling override
-        file ``<stem>.local<suffix>`` (e.g. ``config-dev.local.yml`` next to
-        ``config-dev.yml``) exists *as a regular file*, it is appended as a
-        further path to load.  A main path that is itself already a
-        ``*.local.<suffix>`` file never gets a (nested) override.  Passing
-        ``local_overrides=False`` disables the lookup entirely, so the result
-        is always just ``[main]``.
-        """
-        if env is None:
-            env = _os.environ
-        if path is None:
-            _LOGGER.debug("[config] Check if env WSJRDP_SCRIPTS_CONFIG is set")
-            if (path_from_env := env.get("WSJRDP_SCRIPTS_CONFIG")) is not None:
-                _LOGGER.info("[config] Use env WSJRDP_SCRIPTS_CONFIG=%s", path_from_env)
-                path = path_from_env
-            else:
-                path = "config-dev.yml"
-        is_bare_name = not _os.path.dirname(path)
-        requested_path = _pathlib.Path(path)
-        main_path = (
-            _find_in_config_dirs(requested_path) if is_bare_name else requested_path
-        )
-        paths = [main_path]
-        # ``main_path.name`` guards against degenerate paths (e.g. an empty
-        # ``WSJRDP_SCRIPTS_CONFIG`` -> ``Path(".")``), for which ``with_stem``
-        # would raise; such a path yields just ``[main]`` (as before).
-        if local_overrides and main_path.name and not main_path.stem.endswith(".local"):
-            local_path = requested_path.with_stem(requested_path.stem + ".local")
-            if is_bare_name:
-                local_path = _find_in_config_dirs(local_path)
-            if local_path.is_file():
-                paths.append(local_path)
-        return paths
 
     def asdict(self) -> dict[str, _typing.Any]:
         d = _dataclasses.asdict(self)
@@ -503,8 +457,11 @@ class WsjRdpContext:
             self.parse_arguments(argument_parser=argument_parser, argv=argv)
 
         # wsjrdp_scripts config
+        config_args = self._parsed_args.config_files if self._parsed_args else None
+        if config_args and config is not None:
+            raise ValueError("This script sets its config itself, do not use --config")
         if config is None:
-            config = WsjRdpContextConfig.from_file()
+            config = WsjRdpContextConfig.from_file(config_args)
         elif not isinstance(config, WsjRdpContextConfig):
             config = WsjRdpContextConfig.from_file(config)
         self._config = config
@@ -675,6 +632,14 @@ class WsjRdpContext:
     def add_common_argument_parser_arguments(
         self, p: _argparse.ArgumentParser, /
     ) -> None:
+        p.add_argument(
+            "--config",
+            metavar="<file>",
+            dest="config_files",
+            action="append",
+            help="""Config file, replaces WSJRDP_SCRIPTS_CONFIG. Can be given several
+            times, a later file overrides the earlier ones. (Default: config-dev.yml)""",
+        )
         p.add_argument(
             "--dry-run",
             "-n",
@@ -2185,17 +2150,136 @@ def _to_bool(name: str, value: bool | str) -> bool:
         raise ValueError(f"Invalid config {name}! Expected bool, got {value!r}")
 
 
-def _find_in_config_dirs(path: _pathlib.Path) -> _pathlib.Path:
-    """Look up the bare file name *path* in the config directories.
-
-    If *path* exists itself or there is no match, it is returned as is.
+def _config_entries(
+    path: str | _pathlib.Path | _collections_abc.Iterable[str | _pathlib.Path] | None,
+    *,
+    env: _collections_abc.Mapping[str, str],
+) -> list[str | _pathlib.Path]:
     """
-    if path.name and not path.is_file():
-        for config_dir in _CONFIG_DIRS:
-            config_path = config_dir.expanduser() / path
-            if config_path.is_file():
-                return config_path
-    return path
+    >>> _config_entries(None, env={"WSJRDP_SCRIPTS_CONFIG": "config-dev.yml:dir/x.yml"})
+    ['config-dev.yml', 'dir/x.yml']
+    >>> _config_entries(None, env={})
+    ['config-dev.yml']
+    >>> _config_entries("a.yml", env={"WSJRDP_SCRIPTS_CONFIG": "b.yml"})
+    ['a.yml']
+    """
+    if path is None:
+        if (env_val := env.get(_CONFIG_ENV_NAME)) is None:
+            return ["config-dev.yml"]
+        _LOGGER.info("[config] Use env %s=%s", _CONFIG_ENV_NAME, env_val)
+        entries: list[str | _pathlib.Path] = [*env_val.split(":")]
+    elif isinstance(path, (str, _pathlib.Path)):
+        entries = [path]
+    else:
+        entries = list(path)
+    if not entries or "" in entries:
+        raise ValueError(f"Empty config file name in {entries!r}")
+    return entries
+
+
+def _config_file_candidates(
+    entry: str | _pathlib.Path,
+    *,
+    config_dir: _pathlib.Path = _pathlib.Path("."),
+    local_overrides: bool = True,
+) -> list[_pathlib.Path]:
+    """The files that can belong to one config entry; a later file wins.
+
+    A bare file name is searched in all config directories.  A path with a
+    directory part names exactly one file and ignores *config_dir*.  The
+    string ``./config.yml`` has a directory part, but ``Path("./config.yml")``
+    does not: :mod:`pathlib` drops the ``./``.
+
+    ``<stem>.worktree<suffix>`` and then ``<stem>.local<suffix>`` are searched
+    the same way, unless *entry* itself is such a file.
+    """
+    main_path = _pathlib.Path(entry)
+    config_dirs = (
+        [main_path.parent]
+        if _os.path.dirname(entry)
+        else [
+            _pathlib.Path("~/.config/wsjrdp_scripts").expanduser(),
+            config_dir / ".wsjrdp_scripts_local_config",
+            config_dir,
+        ]
+    )
+    names = [main_path.name]
+    if local_overrides and not main_path.stem.endswith(_CONFIG_OVERRIDE_SUFFIXES):
+        names += [
+            f"{main_path.stem}{suffix}{main_path.suffix}"
+            for suffix in _CONFIG_OVERRIDE_SUFFIXES
+        ]
+    return [directory / name for name in names for directory in config_dirs]
+
+
+def _find_config_file_paths(
+    entry: str | _pathlib.Path,
+    *,
+    config_dir: _pathlib.Path = _pathlib.Path("."),
+    local_overrides: bool = True,
+) -> list[_pathlib.Path]:
+    """The existing files of one config entry, in the order to merge them.
+
+    The override files are optional, the main file is not.
+    """
+    candidates = _config_file_candidates(
+        entry, config_dir=config_dir, local_overrides=local_overrides
+    )
+    found = [path for path in candidates if path.is_file()]
+    _LOGGER.info(
+        "[config] Files for %s, a later file overrides the earlier ones:%s",
+        entry,
+        "".join(
+            f"\n  {'read     ' if path in found else 'not found'}  {path}"
+            for path in candidates
+        ),
+    )
+    main_name = _pathlib.Path(entry).name
+    if not any(path.name == main_name for path in found):
+        raise FileNotFoundError(f"Config file {entry} not found")
+    return found
+
+
+def _load_config_entry(
+    entry: str | _pathlib.Path,
+    *,
+    config_dir: _pathlib.Path = _pathlib.Path("."),
+    local_overrides: bool = True,
+) -> _collections_abc.Iterator[tuple[str, dict[str, _typing.Any]]]:
+    """Load the files of one config entry as pairs of source and content.
+
+    If no file of the entry sets ``is_production``, a production file name
+    does.  So a production entry counts as production at any position of a
+    list.
+    """
+    import yaml as _yaml
+
+    is_production = None
+    for path in _find_config_file_paths(
+        entry, config_dir=config_dir, local_overrides=local_overrides
+    ):
+        with open(path, "r", encoding="utf-8") as f:
+            content = _yaml.load(f, Loader=_yaml.FullLoader) or {}
+        is_production = content.get("is_production", is_production)
+        yield str(path), content
+    name = _pathlib.Path(entry).name
+    if is_production is None and name in ("config.yml", "config-prod.yml"):
+        yield f"file name {name}", {"is_production": True}
+
+
+def _merge_config(
+    config: dict[str, _typing.Any], override: dict[str, _typing.Any], *, source: str
+) -> None:
+    """Merge *override* into *config* in place, but keep ``is_production: true``."""
+    was_production = bool(config.get("is_production"))
+    _merge_dicts(config, override)
+    if was_production and not config.get("is_production"):
+        _LOGGER.warning(
+            "[config] Ignore is_production=%s from %s: is already true",
+            override["is_production"],
+            source,
+        )
+        config["is_production"] = True
 
 
 def _merge_dicts(
@@ -2203,13 +2287,17 @@ def _merge_dicts(
 ) -> dict[str, _typing.Any]:
     """Recursively merge *override* into *base* in place; *override* wins.
 
-    Nested dicts are merged; any other value (lists included) replaces. Returns
-    *base*.
+    Nested dicts are merged, ``None`` deletes the key, any other value (lists
+    included) replaces. Returns *base*.
     """
     for key, value in override.items():
-        existing = base.get(key)
-        if isinstance(existing, dict) and isinstance(value, dict):
-            _merge_dicts(existing, value)
+        if value is None:
+            base.pop(key, None)
+        elif isinstance(value, dict):
+            existing = base.get(key)
+            base[key] = _merge_dicts(
+                existing if isinstance(existing, dict) else {}, value
+            )
         else:
             base[key] = value
     return base

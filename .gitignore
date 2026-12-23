@@ -22,6 +22,8 @@ config-prod.yml
 config.yml
 config-*.local.yml
 config.local.yml
+config-*.worktree.yml
+config.worktree.yml
 qr_code/*/*.png
 /data
 

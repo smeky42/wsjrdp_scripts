@@ -17,15 +17,9 @@ smtp_server: "localhost"
 smtp_port: 1025
 
 mail_accounts:
-  anmeldung@worldscoutjamboree.de:
-    smtp_server: localhost
-    smtp_port: 1025
-  unit-management@worldscoutjamboree.de:
-    smtp_server: localhost
-    smtp_port: 1025
-  finanzen@worldscoutjamboree.de:
-    smtp_server: localhost
-    smtp_port: 1025
+  anmeldung@worldscoutjamboree.de: {}
+  unit-management@worldscoutjamboree.de: {}
+  finanzen@worldscoutjamboree.de: {}
 
 # Mailcow API
 mail_api_url: http://localhost:3082

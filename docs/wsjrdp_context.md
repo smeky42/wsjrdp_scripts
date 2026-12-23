@@ -128,8 +128,11 @@ a property enforced by the database, not by code review.
 Several independent layers must all agree before anything is written
 in production:
 
-1. `is_production` comes from the loaded config file; development and
-   integration configs never trigger the production paths.
+1. `is_production` comes from the loaded config; development and
+   integration configs never trigger the production paths. A production
+   file name counts as production, at any position of a config list,
+   unless its files set `is_production`. A later file cannot undo
+   `is_production: true`.
 2. **Explicit script-level approval:**
    `ctx.require_approval_to_run_in_prod(prompt=...)` asks on the
    console and raises `SystemExit(0)` when declined. Outside
