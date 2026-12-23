@@ -52,6 +52,12 @@ __all__ = [
 
 _LOGGER = _logging.getLogger(__name__)
 
+# Searched in this order, after the current directory.
+_CONFIG_DIRS = (
+    _pathlib.Path(".wsjrdp_scripts_local_config"),
+    _pathlib.Path("~/.config/wsjrdp_scripts"),
+)
+
 # The config keys of the per-purpose Hitobito API tokens:
 # ``hitobito_api_token_<purpose>`` (see WsjRdpContext.get_hitobito_api_token).
 _HITOBITO_API_TOKEN_PREFIX = "hitobito_api_token_"
@@ -107,6 +113,11 @@ class WsjRdpContextConfig:
     helpdesk_password: str = ""
     helpdesk_fin_service_desk_id: str | int = 3
     helpdesk_fin_request_type_id: str | int = 33
+
+    # Login for the registration system of the Polish organizers.
+    polen_url: str = ""
+    polen_user: str = ""
+    polen_pw: str = ""
 
     datev_beraternummer: str | None = None
     datev_mandantennummer: str | None = None
@@ -223,6 +234,9 @@ class WsjRdpContextConfig:
             helpdesk_password=config.get("helpdesk_password", ""),
             helpdesk_fin_service_desk_id=config.get("helpdesk_fin_service_desk_id", 3),
             helpdesk_fin_request_type_id=config.get("helpdesk_fin_request_type_id", 33),
+            polen_url=str(config.get("polen_url", "") or ""),
+            polen_user=str(config.get("polen_user", "") or ""),
+            polen_pw=str(config.get("polen_pw", "") or ""),
             datev_beraternummer=config.get("datev_beraternummer"),
             datev_mandantennummer=config.get("datev_mandantennummer"),
             hitobito_time_zone=config.get("hitobito_time_zone", "Europe/Zurich"),
@@ -244,7 +258,14 @@ class WsjRdpContextConfig:
         the *main* config file that :meth:`from_file` would read: an explicit
         *path*, else ``env['WSJRDP_SCRIPTS_CONFIG']`` (*env* defaults to
         :data:`os.environ`), else ``config-dev.yml``.  It is returned
-        unconditionally -- its existence on disk is *not* checked here.
+        even if it does not exist on disk.
+
+        A bare file name (no directory part) is looked up in the current
+        directory first, then in ``.wsjrdp_scripts_local_config/`` below it,
+        then in ``~/.config/wsjrdp_scripts/``.
+        This applies to the main file and to its override file separately.
+        The string ``./config.yml`` has a directory part, but
+        ``Path("./config.yml")`` does not: :mod:`pathlib` drops the ``./``.
 
         When *local_overrides* is true (the default) and a sibling override
         file ``<stem>.local<suffix>`` (e.g. ``config-dev.local.yml`` next to
@@ -263,13 +284,19 @@ class WsjRdpContextConfig:
                 path = path_from_env
             else:
                 path = "config-dev.yml"
-        main_path = _pathlib.Path(path)
+        is_bare_name = not _os.path.dirname(path)
+        requested_path = _pathlib.Path(path)
+        main_path = (
+            _find_in_config_dirs(requested_path) if is_bare_name else requested_path
+        )
         paths = [main_path]
         # ``main_path.name`` guards against degenerate paths (e.g. an empty
         # ``WSJRDP_SCRIPTS_CONFIG`` -> ``Path(".")``), for which ``with_stem``
         # would raise; such a path yields just ``[main]`` (as before).
         if local_overrides and main_path.name and not main_path.stem.endswith(".local"):
-            local_path = main_path.with_stem(main_path.stem + ".local")
+            local_path = requested_path.with_stem(requested_path.stem + ".local")
+            if is_bare_name:
+                local_path = _find_in_config_dirs(local_path)
             if local_path.is_file():
                 paths.append(local_path)
         return paths
@@ -2156,6 +2183,19 @@ def _to_bool(name: str, value: bool | str) -> bool:
         return False
     else:
         raise ValueError(f"Invalid config {name}! Expected bool, got {value!r}")
+
+
+def _find_in_config_dirs(path: _pathlib.Path) -> _pathlib.Path:
+    """Look up the bare file name *path* in the config directories.
+
+    If *path* exists itself or there is no match, it is returned as is.
+    """
+    if path.name and not path.is_file():
+        for config_dir in _CONFIG_DIRS:
+            config_path = config_dir.expanduser() / path
+            if config_path.is_file():
+                return config_path
+    return path
 
 
 def _merge_dicts(

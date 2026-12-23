@@ -41,6 +41,10 @@ scripts run against.
 1. **NEVER use, read, print or reference `config-prod.yml` in
    scripts.** That file contains production secrets. Never set the
    environment variable `WSJRDP_SCRIPTS_CONFIG`.
+   The same applies to **every file in the directories
+   `.wsjrdp_scripts_local_config/` and `~/.config/wsjrdp_scripts/`**,
+   whatever its name: never read, print or search these files. Exclude
+   the directories from recursive searches (e.g. `grep -r`).
 2. **Treat every `config-*.yml` as secret.** Assume that even
    `config-dev.yml` contains partially real (production) credentials.
    Never copy config-file contents into answers, commits, skills, logs

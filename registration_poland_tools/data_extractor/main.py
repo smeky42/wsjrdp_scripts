@@ -4,12 +4,10 @@
 import datetime
 import json
 import logging
-import os
 import time
 from pathlib import Path
 
 import wsjrdp2027
-import yaml
 from playwright.sync_api import Playwright, sync_playwright
 
 _LOGGER = logging.getLogger(__name__)
@@ -17,19 +15,17 @@ _LOGGER = logging.getLogger(__name__)
 REGISTRATION_NUMBER_COLUMN = "wsj_registration_number"
 
 
-# Like the wsjrdp2027 context: honor WSJRDP_SCRIPTS_CONFIG when set, else
-# default to the dev config.
-CONFIG_FILE = os.environ.get("WSJRDP_SCRIPTS_CONFIG", "config-dev.yml")
-
-with open(CONFIG_FILE, "r") as yamlfile:
-    config = yaml.load(yamlfile, Loader=yaml.FullLoader)
+config = wsjrdp2027.WsjRdpContextConfig.from_file()
+for _key in ("polen_url", "polen_user", "polen_pw"):
+    if not getattr(config, _key):
+        raise SystemExit(f"Missing config key: {_key}")
 
 BASE_DIR = Path(__file__).resolve().parent
 DATA_DIR = BASE_DIR / "data"
 
 AUTH_FILE = DATA_DIR / "auth.json"
 
-BASE_URL = f"https://{config["polen_url"]}"
+BASE_URL = f"https://{config.polen_url}"
 
 HEADERS = {
     "User-Agent": (
@@ -86,7 +82,7 @@ def __update_hitobito(data) -> None:
         _LOGGER.warning("No records with email address - skipping Hitobito update")
         return
 
-    ctx = wsjrdp2027.WsjRdpContext(CONFIG_FILE, out_dir=DATA_DIR)
+    ctx = wsjrdp2027.WsjRdpContext(config, out_dir=DATA_DIR)
     today = ctx.today.isoformat()
 
     with ctx.hitobito_psycopg_connection(read_only=False) as conn:
@@ -236,8 +232,8 @@ def __get_all(api_request_context):
 
 
 def __login(page):
-    page.locator("#registration_login_username_textbox").fill(config["polen_user"])
-    page.locator("#registration_login_password_textbox").fill(config["polen_pw"])
+    page.locator("#registration_login_username_textbox").fill(config.polen_user)
+    page.locator("#registration_login_password_textbox").fill(config.polen_pw)
 
     checkbox = page.get_by_role("checkbox", name="Privacy Terms")
     checkbox.wait_for(state="visible", timeout=5000)
@@ -259,13 +255,13 @@ def __run(playwright: Playwright) -> None:
         context_options["storage_state"] = str(AUTH_FILE)
 
     context = browser.new_context(**context_options)
-    
+
     try:
         page = context.new_page()
-        page.goto(f"https://{config["polen_url"]}/Registration/Account")
+        page.goto(f"https://{config.polen_url}/Registration/Account")
 
         accept_all = page.get_by_role("link", name="Accept All")
-    
+
         if accept_all.is_visible():
             accept_all.click()
 
@@ -273,7 +269,7 @@ def __run(playwright: Playwright) -> None:
 
         time.sleep(5)
         data = __get_all(context.request)
-    
+
         time.sleep(5)
         __export_to_json(data)
         time.sleep(15)
