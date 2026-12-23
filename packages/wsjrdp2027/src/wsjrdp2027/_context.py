@@ -26,7 +26,6 @@ if _typing.TYPE_CHECKING:
 
     import pandas as _pandas
     import psycopg as _psycopg
-    import sshtunnel as _sshtunnel
 
     from . import (
         _batch,
@@ -41,6 +40,7 @@ if _typing.TYPE_CHECKING:
         _ssh_tunnel,
     )
     from ._internal import hitobito_client as _hitobito_client
+    from ._internal.pg_dump_restore import PgDumpFormat as _PgDumpFormat
     from ._models import person as _person
 
 
@@ -80,6 +80,12 @@ class WsjRdpContextConfig:
     db_username: str = ""
     db_password: str = ""
     db_name: str = ""
+    # None: like use_ssh_tunnel
+    db_use_ssh_tunnel: bool | None = None
+    # The PostgreSQL container, on the SSH server or without use_ssh_tunnel
+    # on this computer. If set, pg_dump runs in it.
+    db_container: str = ""
+    db_container_use_sudo: bool = False
 
     smtp_server: str = ""
     smtp_port: int = 0
@@ -138,6 +144,7 @@ class WsjRdpContextConfig:
         | _collections_abc.Iterable[str | _pathlib.Path]
         | None = None,
         *,
+        config_dir: str | _pathlib.Path | None = None,
         env: _collections_abc.Mapping[str, str] | None = None,
         local_overrides: bool = True,
     ) -> _typing.Self:
@@ -150,8 +157,8 @@ class WsjRdpContextConfig:
         then a later entry overrides the earlier ones.  The value ``null``
         deletes an earlier value.  No file can undo ``is_production: true``.
 
-        Bare file names are searched in ``env['WSJRDP_SCRIPTS_CONFIG_DIR']``
-        instead of the current directory, if it is set.
+        Bare file names are searched in *config_dir*, else in
+        ``env['WSJRDP_SCRIPTS_CONFIG_DIR']``, else in the current directory.
 
         ``local_overrides=False`` ignores the ``.worktree`` and ``.local``
         files.
@@ -160,7 +167,9 @@ class WsjRdpContextConfig:
 
         if env is None:
             env = _os.environ
-        config_dir = _pathlib.Path(env.get(_CONFIG_DIR_ENV_NAME, ".")).expanduser()
+        if config_dir is None:
+            config_dir = env.get(_CONFIG_DIR_ENV_NAME, ".")
+        config_dir = _pathlib.Path(config_dir).expanduser()
         config: dict[str, _typing.Any] = {}
         for entry in _config_entries(path, env=env):
             for source, content in _load_config_entry(
@@ -176,7 +185,10 @@ class WsjRdpContextConfig:
         use_ssh_tunnel = _to_bool(
             "use_ssh_tunnel", config.get("use_ssh_tunnel", "true")
         )
-        if use_ssh_tunnel:
+        db_use_ssh_tunnel = config.get("db_use_ssh_tunnel")
+        if db_use_ssh_tunnel is not None:
+            db_use_ssh_tunnel = _to_bool("db_use_ssh_tunnel", db_use_ssh_tunnel)
+        if use_ssh_tunnel or db_use_ssh_tunnel:
             # SSH-Tunnel-Einstellungen
             ssh_host = config["ssh_host"]
             ssh_port = int(config["ssh_port"])
@@ -220,6 +232,11 @@ class WsjRdpContextConfig:
             db_username=config["db_username"],
             db_password=config["db_password"],
             db_name=config["db_name"],
+            db_use_ssh_tunnel=db_use_ssh_tunnel,
+            db_container=str(config.get("db_container", "") or ""),
+            db_container_use_sudo=_to_bool(
+                "db_container_use_sudo", config.get("db_container_use_sudo", False)
+            ),
             # SMTP- and IMAP-Configuration
             **mail_servers,
             smtp_username=str(config.get("smtp_username", "")),
@@ -260,6 +277,13 @@ class WsjRdpContextConfig:
         if mail_accounts := self.mail_accounts:
             d["mail_accounts"] = {k: ma.asdict() for k, ma in mail_accounts.items()}
         return d
+
+    @property
+    def needs_db_ssh_tunnel(self) -> bool:
+        """Whether connections to the database go through an SSH tunnel."""
+        if self.db_use_ssh_tunnel is None:
+            return self.use_ssh_tunnel
+        return self.db_use_ssh_tunnel
 
     def as_ssh_tunnel_config(
         self, *, remote_bind_address: tuple[str, int] | _typing.Literal["db"] | None
@@ -374,7 +398,11 @@ class WsjRdpContext:
 
     def __init__(
         self,
-        config: WsjRdpContextConfig | _pathlib.Path | str | None = None,
+        config: WsjRdpContextConfig
+        | _pathlib.Path
+        | str
+        | _collections_abc.Callable[[_argparse.Namespace], WsjRdpContextConfig]
+        | None = None,
         *,
         setup_logging: bool = True,
         log_level: int | str | None = None,
@@ -394,7 +422,8 @@ class WsjRdpContext:
         """Initialize this context.
 
         Args:
-          config: The config as a config object or filename
+          config: The config as a config object or filename, or a
+            function that loads the config for the parsed arguments
           setup_logging: Do some initial console logging config if
             `True` (default `True`)
           log_level: Console logging level (default INFO)
@@ -457,6 +486,10 @@ class WsjRdpContext:
             self.parse_arguments(argument_parser=argument_parser, argv=argv)
 
         # wsjrdp_scripts config
+        if not isinstance(
+            config, (WsjRdpContextConfig, _pathlib.Path, str, type(None))
+        ):
+            config = config(self.parsed_args)
         config_args = self._parsed_args.config_files if self._parsed_args else None
         if config_args and config is not None:
             raise ValueError("This script sets its config itself, do not use --config")
@@ -1259,7 +1292,7 @@ class WsjRdpContext:
     def _hitobito_db_ssh_tunnel(
         self, force_new: bool = False
     ) -> _ssh_tunnel.SSHTunnel | None:
-        if not self._config.use_ssh_tunnel:
+        if not self._config.needs_db_ssh_tunnel:
             return None
         return self._get_or_create_resource(
             "hitobito_ssh_tunnel",
@@ -1404,27 +1437,6 @@ class WsjRdpContext:
             is_role_change=is_role_change,
         )
 
-    def __create_ssh_forwarder(
-        self, *, remote_bind_address: tuple[str, int]
-    ) -> _sshtunnel.SSHTunnelForwarder:
-        import sshtunnel
-
-        return sshtunnel.SSHTunnelForwarder(
-            (self._config.ssh_host, self._config.ssh_port),
-            ssh_username=self._config.ssh_username,
-            ssh_pkey=self._config.ssh_private_key,
-            remote_bind_address=remote_bind_address,
-        )
-
-    def __ssh_forwarder_to_str(self, forwarder: _sshtunnel.SSHTunnelForwarder) -> str:
-        return f"""
-\thost: {forwarder.ssh_host}
-\tport: {forwarder.ssh_port}
-\tusername: {forwarder.ssh_username}
-\tlocal_binds: {forwarder._local_binds}
-\tremote_binds: {forwarder._remote_binds}
-""".strip("\n ")
-
     @_contextlib.contextmanager
     def psycopg_connect(self) -> _typing.Generator[_psycopg.Connection]:
         from . import _psycopg_client
@@ -1443,66 +1455,20 @@ class WsjRdpContext:
         self,
         *,
         dump_path: str | _pathlib.Path,
-        format: _typing.Literal[
-            "p", "plain", "c", "custom", "d", "directory", "t", "tar"
-        ] = "plain",
+        format: _PgDumpFormat = "plain",
         column_inserts: bool = False,
+        compress: str | None = None,
     ) -> None:
-        import contextlib
-        import os as _os
-        import pathlib as _pathlib
-        import shlex
-        import subprocess
+        """Dump the database to *dump_path*, see
+        :func:`wsjrdp2027._internal.pg_dump_restore.pg_dump`."""
+        from ._internal import pg_dump_restore
 
-        import humanfriendly as _humanfriendly
-
-        env = _os.environ.copy()
-        env["PGPASSWORD"] = self._config.db_password
-
-        dump_path = _pathlib.Path(dump_path).resolve()
-        rel_dump_path = dump_path.relative_to(_pathlib.Path.cwd(), walk_up=True)
-
-        with contextlib.ExitStack() as exit_stack:
-            if self._config.use_ssh_tunnel:
-                forwarder = self.__create_ssh_forwarder(
-                    remote_bind_address=(self._config.db_host, self._config.db_port)
-                )
-                _LOGGER.info(
-                    "[pg_dump] Start SSH tunnel:\n%s",
-                    self.__ssh_forwarder_to_str(forwarder),
-                )
-                exit_stack.enter_context(forwarder)
-
-                db_host = forwarder.local_bind_host
-                db_port = forwarder.local_bind_port
-            else:
-                db_host = self._config.db_host
-                db_port = self._config.db_port
-
-            pg_dump_cmd = [
-                "pg_dump",
-                f"--host={db_host}",
-                f"--username={self._config.db_username}",
-                f"--port={db_port}",
-                f"--dbname={self._config.db_name}",
-                f"--format={format}",
-                f"--file={rel_dump_path}",
-            ]
-            if column_inserts:
-                pg_dump_cmd.append("--column-inserts")
-            pg_dump_cmd_str = " ".join(shlex.quote(a) for a in pg_dump_cmd)
-
-            _LOGGER.info(
-                "[pg_dump] Run %s (passing db_password in env PGPASSWORD)",
-                pg_dump_cmd_str,
-            )
-            subprocess.run(pg_dump_cmd, env=env, check=True)
-        size = _os.path.getsize(dump_path)
-        _LOGGER.info(
-            "[pg_dump] Wrote %s (%s / %s bytes)",
-            rel_dump_path,
-            _humanfriendly.format_size(size, binary=True),
-            size,
+        pg_dump_restore.pg_dump(
+            self._config,
+            dump_path=dump_path,
+            format=format,
+            column_inserts=column_inserts,
+            compress=compress,
         )
 
     def pg_restore(
@@ -1510,96 +1476,46 @@ class WsjRdpContext:
         *,
         dump_path: str | _pathlib.Path,
         restore_into_production: bool = False,
-        terminate_other_clients: bool = False,
+        terminate_other_clients: bool = True,
         restore_privileges: bool | None = None,
     ) -> None:
-        import contextlib
-        import os as _os
-        import pathlib as _pathlib
-        import shlex
-        import subprocess
+        """Replace the database with a dump, see
+        :func:`wsjrdp2027._internal.pg_dump_restore.pg_restore`."""
+        from ._internal import pg_dump_restore
 
-        db_name = self._config.db_name
+        pg_dump_restore.pg_restore(
+            self._config,
+            dump_path=dump_path,
+            restore_into_production=restore_into_production,
+            terminate_other_clients=terminate_other_clients,
+            restore_privileges=restore_privileges,
+        )
 
-        # By default we do not restore into a production database
-        is_production = self._config.is_production or db_name in ["hitobito_production"]
-        if is_production and not restore_into_production:
-            raise RuntimeError(
-                "No restore into a production config unless 'restore_into_production' is True"
-            )
+    def pg_dump_and_restore(
+        self,
+        target: WsjRdpContext,
+        *,
+        dump_path: str | _pathlib.Path | None = None,
+        stream: bool | None = None,
+        compress: str | None = None,
+        restore_into_production: bool = False,
+        terminate_other_clients: bool = True,
+        restore_privileges: bool | None = None,
+    ) -> None:
+        """Replace the database of *target* with the one of this context, see
+        :func:`wsjrdp2027._internal.pg_dump_restore.pg_dump_and_restore`."""
+        from ._internal import pg_dump_restore
 
-        # Roles referenced by GRANTs (e.g. 'logistic') usually only exist in production
-        if restore_privileges is None:
-            restore_privileges = is_production
-
-        env = _os.environ.copy()
-        env["PGPASSWORD"] = self._config.db_password
-
-        dump_path = _pathlib.Path(dump_path).resolve()
-        rel_dump_path = dump_path.relative_to(_pathlib.Path.cwd(), walk_up=True)
-
-        with contextlib.ExitStack() as exit_stack:
-            if self._config.use_ssh_tunnel:
-                forwarder = self.__create_ssh_forwarder(
-                    remote_bind_address=(self._config.db_host, self._config.db_port)
-                )
-                _LOGGER.info(
-                    "[pg_restore] Start SSH tunnel:\n%s",
-                    self.__ssh_forwarder_to_str(forwarder),
-                )
-                exit_stack.enter_context(forwarder)
-
-                db_host = forwarder.local_bind_host
-                db_port = forwarder.local_bind_port
-            else:
-                db_host = self._config.db_host
-                db_port = self._config.db_port
-
-            def run_psql(command, dbname: str | None = "postgres"):
-                cmd = [
-                    "psql",
-                    f"--host={db_host}",
-                    f"--username={self._config.db_username}",
-                    f"--port={db_port}",
-                ]
-                if dbname:
-                    cmd.append(f"--dbname={dbname}")
-                cmd += [
-                    "-c",
-                    str(command),
-                ]
-                cmd_str = " ".join(shlex.quote(a) for a in cmd)
-                _LOGGER.info(
-                    "[pg_restore] Run %s (passing db_password in env PGPASSWORD)",
-                    cmd_str,
-                )
-                subprocess.run(cmd, env=env, check=True)
-
-            def run_pg_restore(*args):
-                cmd = [
-                    "pg_restore",
-                    f"--host={db_host}",
-                    f"--username={self._config.db_username}",
-                    f"--port={db_port}",
-                    f"--dbname={self._config.db_name}",
-                    *args,
-                ]
-                cmd_str = " ".join(shlex.quote(str(a)) for a in cmd)
-                _LOGGER.info("[pg_restore] Run %s", cmd_str)
-                subprocess.run(cmd, env=env, check=True)
-
-            quoted_db_name = f'"{db_name}"'
-            if terminate_other_clients:
-                run_psql(
-                    f"SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE datname = '{db_name}';"
-                )
-            run_psql(f"DROP DATABASE IF EXISTS {quoted_db_name};")
-            run_psql(f"CREATE DATABASE {quoted_db_name};")
-            restore_args = ["--format=custom", "--clean", "--if-exists", "--no-owner"]
-            if not restore_privileges:
-                restore_args.append("--no-privileges")
-            run_pg_restore(*restore_args, rel_dump_path)
-            _LOGGER.info("[pg_restore] Finished restore")
+        pg_dump_restore.pg_dump_and_restore(
+            self._config,
+            target._config,
+            dump_path=dump_path,
+            stream=stream,
+            compress=compress,
+            restore_into_production=restore_into_production,
+            terminate_other_clients=terminate_other_clients,
+            restore_privileges=restore_privileges,
+        )
 
     @staticmethod
     def __normalize_email_addr(addr: str | None) -> str:
@@ -2226,17 +2142,18 @@ def _find_config_file_paths(
         entry, config_dir=config_dir, local_overrides=local_overrides
     )
     found = [path for path in candidates if path.is_file()]
+    for path in candidates:
+        if path not in found:
+            _LOGGER.debug("[config] Not found: %s", path)
+    main_name = _pathlib.Path(entry).name
+    if not any(path.name == main_name for path in found):
+        searched = ", ".join(str(p) for p in candidates if p.name == main_name)
+        raise FileNotFoundError(f"Config file {entry} not found, searched: {searched}")
     _LOGGER.info(
         "[config] Files for %s, a later file overrides the earlier ones:%s",
         entry,
-        "".join(
-            f"\n  {'read     ' if path in found else 'not found'}  {path}"
-            for path in candidates
-        ),
+        "".join(f"\n  {path}" for path in found),
     )
-    main_name = _pathlib.Path(entry).name
-    if not any(path.name == main_name for path in found):
-        raise FileNotFoundError(f"Config file {entry} not found")
     return found
 
 
