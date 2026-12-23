@@ -283,22 +283,31 @@ class Test_find_config_file_paths:
         with pytest.raises(FileNotFoundError, match="c.yml not found"):
             _find_config_file_paths(path)
 
-    def test_searched_files_are_logged_in_order(self, create, resolve, caplog):
+    def test_read_files_are_logged_in_order(self, create, resolve, caplog):
         caplog.set_level(logging.INFO)
         create(["c.yml", "H/c.local.yml"])
         _find_config_file_paths("c.yml")
-        assert [line.split() for line in caplog.messages[0].splitlines()[1:]] == [
-            [*status.split(), str(resolve(name))]
-            for status, name in [
-                ("not found", "H/c.yml"),
-                ("not found", "L/c.yml"),
-                ("read", "c.yml"),
-                ("not found", "H/c.worktree.yml"),
-                ("not found", "L/c.worktree.yml"),
-                ("not found", "c.worktree.yml"),
-                ("read", "H/c.local.yml"),
-                ("not found", "L/c.local.yml"),
-                ("not found", "c.local.yml"),
+        [message] = caplog.messages
+        assert [line.strip() for line in message.splitlines()[1:]] == [
+            str(resolve("c.yml")),
+            str(resolve("H/c.local.yml")),
+        ]
+
+    def test_missing_files_are_logged_for_debugging(self, create, resolve, caplog):
+        caplog.set_level(logging.DEBUG)
+        create(["c.yml", "H/c.local.yml"])
+        _find_config_file_paths("c.yml")
+        debug = [r.getMessage() for r in caplog.records if r.levelno == logging.DEBUG]
+        assert debug == [
+            f"[config] Not found: {resolve(name)}"
+            for name in [
+                "H/c.yml",
+                "L/c.yml",
+                "H/c.worktree.yml",
+                "L/c.worktree.yml",
+                "c.worktree.yml",
+                "L/c.local.yml",
+                "c.local.yml",
             ]
         ]
 

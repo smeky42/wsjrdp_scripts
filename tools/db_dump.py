@@ -34,6 +34,13 @@ def create_argument_parser():
         default="custom",
         choices=["p", "plain", "c", "custom", "d", "directory", "t", "tar"],
     )
+    p.add_argument(
+        "-Z",
+        "--compress",
+        metavar="METHOD[:LEVEL]",
+        help="Compression of the dump, see pg_dump --compress, for example zstd:9, gzip:6 or none."
+        " Default: zstd:6 for the formats custom and directory, else none",
+    )
     p.add_argument("dump_path", nargs="?")
     return p
 
@@ -54,7 +61,10 @@ def main(argv=None):
             dump_path = dump_path.with_name(dump_path.name + ext)
 
     ctx.pg_dump(
-        dump_path=dump_path, format=args.format, column_inserts=args.column_inserts
+        dump_path=dump_path,
+        format=args.format,
+        column_inserts=args.column_inserts,
+        compress=args.compress,
     )
 
 

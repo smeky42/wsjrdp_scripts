@@ -1,6 +1,9 @@
 #!/usr/bin/env -S uv run
 """Restore the database.
 
+The dump goes into a temporary database first. It replaces the current
+database only after a successful restore.
+
 ..important:: Restoring into production is by default not allowed.
 """
 
@@ -15,7 +18,14 @@ def create_argument_parser():
     import argparse
 
     p = argparse.ArgumentParser()
-    p.add_argument("--terminate-other-clients", action="store_true", default=False)
+    p.add_argument(
+        "--terminate-other-clients",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="After the restore, close the connections of other clients to the"
+        " current database (default). With --no-terminate-other-clients, the"
+        " script stops at the start if there are other clients.",
+    )
     p.add_argument("dump_path", nargs="?")
     return p
 
