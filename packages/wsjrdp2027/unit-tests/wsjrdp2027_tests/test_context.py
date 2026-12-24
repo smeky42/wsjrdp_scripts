@@ -184,15 +184,12 @@ class Test_find_config_file_paths:
 
     @pytest.fixture
     def resolve(self, tmp_path, monkeypatch, home_config_dir):
-        """Work in *tmp_path* and replace the short names of the config
-        directories: ``H/`` is the home one, ``L/`` the local one."""
+        """Work in *tmp_path*. ``H/`` is short for the home config directory."""
         monkeypatch.chdir(tmp_path)
 
         def resolve(name: str) -> _pathlib.Path:
             if name.startswith("H/"):
                 return home_config_dir / name[2:]
-            if name.startswith("L/"):
-                return _pathlib.Path(".wsjrdp_scripts_local_config") / name[2:]
             return _pathlib.Path(name)
 
         return resolve
@@ -235,12 +232,12 @@ class Test_find_config_file_paths:
             ),
             # no other directory is searched
             (
-                ["d/c.yml", "c.local.yml", "H/c.yml", "H/c.local.yml", "L/c.local.yml"],
+                ["d/c.yml", "c.local.yml", "H/c.yml", "H/c.local.yml"],
                 "d/c.yml",
                 ["d/c.yml"],
             ),
             # "./" makes it a path
-            (["c.yml", "H/c.yml", "L/c.local.yml"], "./c.yml", ["c.yml"]),
+            (["c.yml", "H/c.yml", "H/c.local.yml"], "./c.yml", ["c.yml"]),
             (["c.yml", "c.local.yml"], "./c.yml", ["c.yml", "c.local.yml"]),
         ],
     )
@@ -253,8 +250,7 @@ class Test_find_config_file_paths:
         [
             (["c.yml"], ["c.yml"]),
             (["H/c.yml"], ["H/c.yml"]),
-            (["L/c.yml"], ["L/c.yml"]),
-            (["c.yml", "L/c.yml", "H/c.yml"], ["H/c.yml", "L/c.yml", "c.yml"]),
+            (["c.yml", "H/c.yml"], ["H/c.yml", "c.yml"]),
             # the main file and the overrides can be in different directories
             (["c.yml", "H/c.local.yml"], ["c.yml", "H/c.local.yml"]),
             (["H/c.yml", "c.worktree.yml"], ["H/c.yml", "c.worktree.yml"]),
@@ -262,13 +258,13 @@ class Test_find_config_file_paths:
             (
                 [
                     f"{directory}c{suffix}.yml"
-                    for directory in ("", "L/", "H/")
+                    for directory in ("", "H/")
                     for suffix in (".local", ".worktree", "")
                 ],
                 [
                     f"{directory}c{suffix}.yml"
                     for suffix in ("", ".worktree", ".local")
-                    for directory in ("H/", "L/", "")
+                    for directory in ("H/", "")
                 ],
             ),
         ],
@@ -302,11 +298,8 @@ class Test_find_config_file_paths:
             f"[config] Not found: {resolve(name)}"
             for name in [
                 "H/c.yml",
-                "L/c.yml",
                 "H/c.worktree.yml",
-                "L/c.worktree.yml",
                 "c.worktree.yml",
-                "L/c.local.yml",
                 "c.local.yml",
             ]
         ]
@@ -484,10 +477,9 @@ class Test_config_list:
 
     def test_config_dir_replaces_the_current_directory(self, tmp_path, monkeypatch):
         other = tmp_path / "other"
-        local_config = other / ".wsjrdp_scripts_local_config"
-        local_config.mkdir(parents=True)
+        other.mkdir()
         _touch(other / "config-dev.yml", _MAIN_CONFIG_YAML + "db_name: other\n")
-        _touch(local_config / "config-dev.local.yml", "db_port: 2\n")
+        _touch(other / "config-dev.local.yml", "db_port: 2\n")
         monkeypatch.setenv("WSJRDP_SCRIPTS_CONFIG_DIR", str(other))
         assert self._db(self._ctx().config) == ("main-db.example", 2, "other")
 

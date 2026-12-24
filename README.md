@@ -39,11 +39,10 @@ Bei einem reinen Dateinamen gelten alle Dateien, die in diesen
 Verzeichnissen liegen. Eine spätere überschreibt die vorherigen:
 
 1. `~/.config/wsjrdp_scripts/`
-2. `.wsjrdp_scripts_local_config/`
-3. aktuelles Verzeichnis
+2. aktuelles Verzeichnis
 
-Ist `WSJRDP_SCRIPTS_CONFIG_DIR` gesetzt, ersetzt es bei 2. und 3. das
-aktuelle Verzeichnis.
+Ist `WSJRDP_SCRIPTS_CONFIG_DIR` gesetzt, ersetzt es das aktuelle
+Verzeichnis.
 
 Danach folgen auf dieselbe Weise die passenden `*.worktree.yml`-Dateien
 und zuletzt die `*.local.yml`-Dateien.

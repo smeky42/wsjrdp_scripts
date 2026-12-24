@@ -2115,7 +2115,6 @@ def _config_file_candidates(
         if _os.path.dirname(entry)
         else [
             _pathlib.Path("~/.config/wsjrdp_scripts").expanduser(),
-            config_dir / ".wsjrdp_scripts_local_config",
             config_dir,
         ]
     )
