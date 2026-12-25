@@ -32,8 +32,8 @@ scripts run against.
 > status/`sepa_status`/`payment_role`, the Rails data model, or the
 > interplay app ↔ scripts): read
 > **[CLAUDE-Hitobito.md](CLAUDE-Hitobito.md)** first. It also carries
-> the rule: only the wagon `app/hitobito_wsjrdp_2027` may be changed,
-> the core `app/hitobito` is read-only.
+> the rule: only the wagon `hitobito_wsjrdp_2027` may be changed, the
+> core `hitobito` is read-only.
 
 
 ## Critical safety rules (always follow)
@@ -187,7 +187,7 @@ re-exported names from `wsjrdp2027`.
   `accounting_tools/sepa_direct_debit.py` produces SEPA XML +
   DATEV CSV + bookings.
 - **Mailings**: `tools/mailing_from_yml.py <yaml>` with a
-  `BatchConfig` YAML; test locally against Mailcatcher
+  `BatchConfig` YAML; test locally against Mailpit
   (`http://localhost:1080`) first, then run productively.
 - **DATEV bookkeeping / master data**: the master-data importers
   (`import_ledger_accounts.py`, `import_cost_centers.py`,
@@ -314,7 +314,7 @@ These tests are allowed to WRITE to that database.
 
 - For testing, always start with **dev** + a small sample: `--limit
   N`, `--skip-email`, `--dry-run`/`dry_run`, possibly
-  `--rollback-for-testing`, and Mailcatcher instead of real SMTP.
+  `--rollback-for-testing`, and Mailpit instead of real SMTP.
 - Adopt the existing patterns (BatchConfig YAML, `WsjRdpContext`, the
   re-exported `wsjrdp2027` functions) instead of building DB access /
   mail dispatch anew.

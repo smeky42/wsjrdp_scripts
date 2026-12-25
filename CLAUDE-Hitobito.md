@@ -13,19 +13,21 @@ as changes to the Rails/Hitobito app are involved.
 
 ## Where things live
 
-- **Additional working directory:** a local checkout of the Hitobito dev
-  setup (corresponds to `github.com/hitobito/development`); its location is
-  machine-specific — ask the user if it is not known. Paths below are given
-  relative to that root as `development/…`.
-- **Hitobito core:** `development/app/hitobito/` — **READ ONLY, NEVER
-  CHANGE.** (Explicit user rule. The core is a separate upstream repo.)
-- **Our wagon (changes go here):**
-  `development/app/hitobito_wsjrdp_2027/` — its own git repo
+The umbrella directory is a checkout of
+[wsj27-anmeldung](https://github.com/wsjrdp/wsj27-anmeldung). It contains the
+core, the wagon and this repo next to each other, each its own git repo. Paths
+below are relative to it. If this checkout has no `../hitobito_wsjrdp_2027`, ask
+the user where the umbrella directory is. Read its `AGENTS.md` too.
+
+- **Hitobito core:** `hitobito/` — **READ ONLY, NEVER CHANGE.** (Explicit
+  user rule. The core is a separate repo.)
+- **Our wagon (changes go here):** `hitobito_wsjrdp_2027/`
   (`github.com/smeky42/hitobito_wsjrdp_2027`).
-- Further wagons may live under `development/app/hitobito_*`.
+- **Separate environments for features:** `worktrees/<name>/`, with a git
+  worktree of each repo and their own containers and database.
 
 **Rule:** changes exclusively in the wagon `hitobito_wsjrdp_2027`. The core
-(`app/hitobito`) and other `app/hitobito_*` wagons are read-only.
+(`hitobito`) and other `hitobito_*` wagons are read-only.
 
 ## What a Hitobito wagon is (in short)
 
@@ -221,13 +223,10 @@ When changing permissions, start here, not in the core.
 >   migration for such a freshly created table.
 
 ### Layout of `db/`
-- **`db/migrate/`** — currently **41 migrations**, file name
-  `YYYYMMDDHHMMSS_snake_case_name.rb` with the class name in CamelCase. The
-  14-digit **timestamp = version = order**. All of them are already `up`
-  (applied); latest version `20260823000300`.
+- **`db/migrate/`** — file name `YYYYMMDDHHMMSS_snake_case_name.rb` with the
+  class name in CamelCase. The 14-digit **timestamp = version = order**.
 - **`db/schema.rb`** — auto-generated, **combined** snapshot (core **+**
-  wagon). `ActiveRecord::Schema[7.1].define(version: 2026_08_23_000300)`.
-  Best reference for the real data model. **Do not edit by hand.**
+  wagon). Best reference for the real data model. **Do not edit by hand.**
 - **`db/schema.rb.diff`** — auto-generated diff showing **only the wagon's
   additions** over the core schema (handy to see "what is ours").
 - **`db/seeds/`** — `groups.rb`, `development/{0_groups,1_people,events}.rb`
@@ -235,13 +234,13 @@ When changing permissions, start here, not in the core.
 
 ### Procedure when creating or changing a table/column
 1. **New file** in `db/migrate/` with a **fresh, ascending timestamp**
-   (greater than `20260823000300`; no collision with existing versions).
+   (greater than the newest version in `db/migrate/`).
 2. Write the migration (conventions below).
-3. Apply it (the core's wagon migration runner):
+3. Apply it (the core's wagon migration runner). Run the command in the
+   umbrella directory, or in `worktrees/<name>` for that environment:
    ```bash
    # recommended:
-   docker exec development-rails-1 bash -lc \
-     'cd /usr/src/app/hitobito && bundle exec rails wagon:migrate'
+   docker compose exec rails bundle exec rails wagon:migrate
    # a single version up/down:
    #   rails app:db:migrate:up   VERSION=<ts>
    #   rails app:db:migrate:down VERSION=<ts>
@@ -252,8 +251,7 @@ When changing permissions, start here, not in the core.
    `[wsjrdp2027]`).
 4. **Re-dump the schema** so `schema.rb` + `schema.rb.diff` are current:
    ```bash
-   docker exec development-rails-1 bash -lc \
-     'cd /usr/src/app/hitobito && bundle exec rails wagon:schema_dump'
+   docker compose exec rails bundle exec rails wagon:schema_dump
    ```
    (The generated `schema.rb`/`schema.rb.diff` belong into the commit.)
 5. **Keep it reversible:** prefer `def change`; for raw SQL / data
@@ -266,8 +264,7 @@ When changing permissions, start here, not in the core.
 > oldest) and thereby **drops tables/columns including data** in the dev DB.
 > To take back exactly **one** migration, always use the single version:
 > ```bash
-> docker exec development-rails-1 bash -lc \
->   'cd /usr/src/app/hitobito && bundle exec rails app:db:migrate:down VERSION=<ts>'
+> docker compose exec rails bundle exec rails app:db:migrate:down VERSION=<ts>
 > ```
 > For a **brand-new, not-yet-merged** table whose migration you are
 > reworking: take exactly that one version `:down`, edit the migration, then
@@ -280,16 +277,14 @@ When changing permissions, start here, not in the core.
 > migrations into the app) · `db:reset:all` / `db:setup:all` / `db:seed:all`.
 > **Dangerous (drops data):** `wagon:revert` (whole wagon), `db:reset:all`.
 
-> **Dev DB broken / data lost?** Full restore of a **fresh prod dump into
-> the dev DB** (no prod access, just a local dump file; `config-dev.yml` is
-> the default config):
+> **Dev DB broken / data lost?** Load a local dump file into the dev DB (no
+> prod access). This replaces the database, so ask the user first. Run it in
+> the umbrella directory:
 > ```bash
-> PATH="/opt/homebrew/opt/postgresql@16/bin:$PATH" \
->   uv run tools/db_restore.py --terminate-other-clients <data/hitobito_production_*.dump>
+> bin/wsj db copy file=<path of the dump> wt=main
 > ```
-> Afterwards `wagon:migrate` (brings the wagon migrations back up) + re-import
-> if needed. Pulling a **fresh** prod dump is user-only (needs `config-prod`,
-> off-limits for me).
+> The app then runs the missing migrations. Re-import if needed. Pulling a
+> **fresh** prod dump is user-only (needs `config-prod`, off-limits for me).
 
 ### Migration conventions (follow the existing ones)
 - **Header:** `# frozen_string_literal: true` + AGPL copyright header
@@ -330,36 +325,36 @@ Python scripts".
 
 ## Dev environment & execution
 
-Runs in **Docker Compose** (from the dev setup root). The containers are
-already running: `development-rails-1` (app, port **3000**), `-worker-1`
-(jobs), `-webpack-1` (3035), `-postgres-1` (**Postgres 16, port 5432**),
-`-mailcatcher-1` (SMTP 1025 / UI **1080**).
+Runs in **Docker Compose**, controlled by the command `bin/wsj` in the umbrella
+directory (`bin/wsj help`). The main environment has the containers
+`wsj27-anmeldung-rails-1` (app, port **3000**), `-worker-1` (jobs),
+`-webpack-1` (3035), `-postgres-1` (**Postgres 16, port 5432**), `-redis-1` and
+`-mailpit-1` (SMTP 1025 / UI **1080**). `bin/wsj env` lists all environments with
+their address and state.
 
 - **App in the browser:** http://localhost:3000/ (302 → login). **Dev DB →
   writes allowed, but carefully** (real effect on the local state, no prod
   effect).
-- **Interactive dev shell:** `./bin/dev-env.sh` opens the `hit` shell; inside
-  it `hit up|down|ps`, `hit rails console|bash|routes|logs`, `hit test …`.
-- **Without the hit shell (most practical for me), read-only evaluation:**
+- **Start, stop, show:** `bin/wsj up|down|ps`. For the environment of a
+  worktree: `bin/wsj wt=<name> up`.
+- **Read-only evaluation (most practical for me):**
   ```bash
-  docker exec development-rails-1 bash -lc \
-    'cd /usr/src/app/hitobito && bundle exec rails runner "puts Person.count"'
+  docker compose exec rails bundle exec rails runner "puts Person.count"
   ```
-  (Container workdir: `/usr/src/app/hitobito`; the wagon is mounted at
-  `/usr/src/app/hitobito_wsjrdp_2027`. `RAILS_ENV=development`.) For
-  **writing** runner calls, ask the user first.
-- **Rails console:** `hit rails console` (or
-  `docker compose run --rm -e SKIP_INIT=1 rails bash -l -c "bundle exec rails c"`).
+  The working directory in the container is the core, with
+  `RAILS_ENV=development`. For **writing** runner calls, ask the user first.
+- **For the user, interactive:** `bin/wsj rails console|bash|routes|logs`.
 - **Migrations:** see the dedicated section **"Database & migrations
   (`db/`)"** above — schema change = always a new migration; migrations on
   `main` are baked, not-yet-merged ones are edited in place.
-- **Mails in dev** land in Mailcatcher: http://localhost:1080/.
+- **Mails in dev** land in Mailpit: http://localhost:1080/.
 
 ## Tests, lint, conventions (wagon)
 
 - **RSpec:** `bin/rspec` (uses Spring, unless `DISABLE_SPRING`). Specs under
   `spec/` (`abilities/`, `features/` (Capybara), `models/`, `api/`),
-  Fabrication + fixtures. Via the hit shell: `hit test …`.
+  Fabrication + fixtures. Run them only as described in the `AGENTS.md` of the
+  wagon: wrong variables overwrite the dev DB.
 - **Rubocop:** `.rubocop.yml` inherits from the core
   (`../hitobito/.rubocop.yml`) + `.rubocop_todo.yml`. `db/`, `config/`,
   `bin/` are excluded.
@@ -373,7 +368,7 @@ already running: `development-rails-1` (app, port **3000**), `-worker-1`
 ## Relationship to the Python scripts (`wsjrdp_scripts`)
 
 The Python scripts in this repo access **the very same Hitobito PostgreSQL
-DB directly** (dev: `localhost:5432`, container `development-postgres-1`).
+DB directly** (dev: `localhost:5432`, container `wsj27-anmeldung-postgres-1`).
 The wagon schema described here (tables `people`, `groups`,
 `accounting_entries`, `wsjrdp_direct_debit_pre_notifications`,
 `wsjrdp_payment_*`, `wsjrdp_ledger_accounts`, `wsjrdp_personal_accounts`,
@@ -392,8 +387,8 @@ app and the scripts:
 
 ## Key rules
 
-1. **Only change `app/hitobito_wsjrdp_2027/`. `app/hitobito/` and other
-   wagons: read-only.**
+1. **Only change `hitobito_wsjrdp_2027/`. `hitobito/` and other wagons:
+   read-only.**
 2. Always extend core behavior via a wagon module (`Wsjrdp2027::*`) hooked
    in through `wagon.rb`, never patch the core.
 3. Dev DB = local, writing allowed, but ask before destructive/mass actions.
