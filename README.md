@@ -10,13 +10,16 @@ Siehe auch [CONTRIBUTING.md](./CONTRIBUTING.md) mit Hinweisen zum Ausführen.
 * `WSJRDP_SCRIPTS_CONFIG_DIR` - Verzeichnis, in dem Konfigurations-Dateien statt im aktuellen
   Verzeichnis gesucht werden (kein Default). Pfade mit Verzeichnis gelten weiterhin ab dem
   aktuellen Verzeichnis.
+* `XDG_CONFIG_HOME` - Absoluter Pfad zum Verzeichnis, in dem `wsjrdp_scripts/` mit den eigenen
+  Konfigurations-Dateien liegt (Default `~/.config`).
 * `WSJRDP_SCRIPTS_START_TIME` - Start-Zeit, wird nur außerhalb von Produktion verwendet (kein Default).
 
 ## Konfigurations-Dateien
 
 Empfehlung: Eigene Konfigurations-Dateien in `~/.config/wsjrdp_scripts/`
 anlegen. Dort liegen Zugangsdaten außerhalb des Repositorys und gelten
-für alle Checkouts und Worktrees.
+für alle Checkouts und Worktrees. Ist `XDG_CONFIG_HOME` gesetzt, gilt
+stattdessen nur `$XDG_CONFIG_HOME/wsjrdp_scripts/`.
 
 * `config-prod.yml` - Zugangsdaten für Produktion.
 * `config-dev.local.yml` - Eigene Werte für die Entwicklung. Sie
@@ -38,7 +41,7 @@ uv run tools/db_dump.py --config=config-dev.yml --config=andere/config-test.yml
 Bei einem reinen Dateinamen gelten alle Dateien, die in diesen
 Verzeichnissen liegen. Eine spätere überschreibt die vorherigen:
 
-1. `~/.config/wsjrdp_scripts/`
+1. `~/.config/wsjrdp_scripts/` bzw. `$XDG_CONFIG_HOME/wsjrdp_scripts/`
 2. aktuelles Verzeichnis
 
 Ist `WSJRDP_SCRIPTS_CONFIG_DIR` gesetzt, ersetzt es das aktuelle
