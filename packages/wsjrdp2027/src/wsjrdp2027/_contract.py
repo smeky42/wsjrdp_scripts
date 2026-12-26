@@ -206,7 +206,9 @@ def contract_problems(
     if status == "confirmed" and contract != "confirmed":
         errors.append("status is 'confirmed' without a contract in force")
     if status == "deregistered" and contract in ("confirmed", "replacement_pending"):
-        errors.append(f"status is 'deregistered' with contract_status {contract!r}")
+        errors.append(
+            f"status is 'deregistered' with contract_status {contract!r}: not collected"
+        )
     if contract in ("confirmed", "replacement_pending") and (
         confirmed_at is None or ended_at is not None
     ):
@@ -225,9 +227,11 @@ def contract_problems(
         errors.append("contract_ended_at before contract_confirmed_at")
     if contract == "replacement_pending":
         notes.append("contract waiting for its replacement: not collected")
-    if contract == "confirmed" and status not in ("confirmed", "deregistered"):
+    if contract == "confirmed" and status == "deregistration_noted":
+        notes.append("contract in force, deregistration noted: not collected")
+    elif contract == "confirmed" and status not in ("confirmed", "deregistered"):
         notes.append(
-            f"contract in force, status {status!r}: not collected by a selection on status"
+            f"contract in force, status {status!r}: collected if an amount is open"
         )
     return errors, notes
 
