@@ -173,6 +173,7 @@ def home_config_dir(tmp_path_factory, monkeypatch) -> _pathlib.Path:
     """Keep the real home directory out of the lookup."""
     home = tmp_path_factory.mktemp("home")
     monkeypatch.setenv("HOME", str(home))
+    monkeypatch.delenv("XDG_CONFIG_HOME", raising=False)
     config_dir = home / ".config" / "wsjrdp_scripts"
     config_dir.mkdir(parents=True)
     return config_dir
@@ -272,6 +273,24 @@ class Test_find_config_file_paths:
     def test_bare_name(self, create, resolve, existing, expected):
         create(existing)
         assert _find_config_file_paths("c.yml") == [resolve(n) for n in expected]
+
+    def test_xdg_config_home_replaces_the_home_directory(
+        self, create, tmp_path, monkeypatch
+    ):
+        create(["c.yml", "H/c.yml", "H/c.local.yml", "xdg/wsjrdp_scripts/c.yml"])
+        monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "xdg"))
+        assert _find_config_file_paths("c.yml") == [
+            tmp_path / "xdg" / "wsjrdp_scripts" / "c.yml",
+            _pathlib.Path("c.yml"),
+        ]
+
+    @pytest.mark.parametrize("value", ["", "xdg", "./xdg"])
+    def test_empty_or_relative_xdg_config_home_is_ignored(
+        self, create, resolve, monkeypatch, value
+    ):
+        create(["H/c.yml", "xdg/wsjrdp_scripts/c.yml", "wsjrdp_scripts/c.yml"])
+        monkeypatch.setenv("XDG_CONFIG_HOME", value)
+        assert _find_config_file_paths("c.yml") == [resolve("H/c.yml")]
 
     @pytest.mark.parametrize("path", ["c.yml", "./c.yml", "d/c.yml"])
     def test_main_file_is_required(self, create, path):
@@ -492,6 +511,14 @@ class Test_config_list:
     def test_empty_config_dir_is_the_current_directory(self):
         config = WsjRdpContextConfig.from_file(env={"WSJRDP_SCRIPTS_CONFIG_DIR": ""})
         assert self._db(config) == ("dev-local", 1, "maindb")
+
+    def test_xdg_config_home_comes_from_env(self, tmp_path):
+        user_dir = tmp_path / "xdg" / "wsjrdp_scripts"
+        user_dir.mkdir(parents=True)
+        _touch(user_dir / "config-dev.local.yml", "db_name: xdg\n")
+        env = {"XDG_CONFIG_HOME": str(tmp_path / "xdg")}
+        config = WsjRdpContextConfig.from_file(env=env)
+        assert self._db(config) == ("dev-local", 1, "xdg")
 
     def test_production_file_name_cannot_be_undone(self, tmp_path):
         _touch(tmp_path / "config-prod.yml", "db_name: p\n")

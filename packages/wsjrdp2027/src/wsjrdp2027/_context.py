@@ -157,8 +157,10 @@ class WsjRdpContextConfig:
         then a later entry overrides the earlier ones.  The value ``null``
         deletes an earlier value.  No file can undo ``is_production: true``.
 
-        Bare file names are searched in *config_dir*, else in
-        ``env['WSJRDP_SCRIPTS_CONFIG_DIR']``, else in the current directory.
+        Bare file names are searched in ``wsjrdp_scripts`` in
+        ``env['XDG_CONFIG_HOME']`` (default ``~/.config``), and in
+        *config_dir*, else in ``env['WSJRDP_SCRIPTS_CONFIG_DIR']``, else in
+        the current directory.
 
         ``local_overrides=False`` ignores the ``.worktree`` and ``.local``
         files.
@@ -173,7 +175,10 @@ class WsjRdpContextConfig:
         config: dict[str, _typing.Any] = {}
         for entry in _config_entries(path, env=env):
             for source, content in _load_config_entry(
-                entry, config_dir=config_dir, local_overrides=local_overrides
+                entry,
+                config_dir=config_dir,
+                local_overrides=local_overrides,
+                env=env,
             ):
                 _merge_config(config, content, source=source)
 
@@ -2093,11 +2098,26 @@ def _config_entries(
     return entries
 
 
+def _user_config_dir(env: _collections_abc.Mapping[str, str]) -> _pathlib.Path:
+    """The config directory of the user, for all checkouts.
+
+    The XDG Base Directory Specification requires to ignore a relative path.
+
+    >>> _user_config_dir({"XDG_CONFIG_HOME": "/xdg"}).as_posix()
+    '/xdg/wsjrdp_scripts'
+    """
+    config_home = _pathlib.Path(env.get("XDG_CONFIG_HOME", ""))
+    if not config_home.is_absolute():
+        config_home = _pathlib.Path("~/.config").expanduser()
+    return config_home / "wsjrdp_scripts"
+
+
 def _config_file_candidates(
     entry: str | _pathlib.Path,
     *,
     config_dir: _pathlib.Path = _pathlib.Path("."),
     local_overrides: bool = True,
+    env: _collections_abc.Mapping[str, str] | None = None,
 ) -> list[_pathlib.Path]:
     """The files that can belong to one config entry; a later file wins.
 
@@ -2114,7 +2134,7 @@ def _config_file_candidates(
         [main_path.parent]
         if _os.path.dirname(entry)
         else [
-            _pathlib.Path("~/.config/wsjrdp_scripts").expanduser(),
+            _user_config_dir(_os.environ if env is None else env),
             config_dir,
         ]
     )
@@ -2132,13 +2152,14 @@ def _find_config_file_paths(
     *,
     config_dir: _pathlib.Path = _pathlib.Path("."),
     local_overrides: bool = True,
+    env: _collections_abc.Mapping[str, str] | None = None,
 ) -> list[_pathlib.Path]:
     """The existing files of one config entry, in the order to merge them.
 
     The override files are optional, the main file is not.
     """
     candidates = _config_file_candidates(
-        entry, config_dir=config_dir, local_overrides=local_overrides
+        entry, config_dir=config_dir, local_overrides=local_overrides, env=env
     )
     found = [path for path in candidates if path.is_file()]
     for path in candidates:
@@ -2161,6 +2182,7 @@ def _load_config_entry(
     *,
     config_dir: _pathlib.Path = _pathlib.Path("."),
     local_overrides: bool = True,
+    env: _collections_abc.Mapping[str, str] | None = None,
 ) -> _collections_abc.Iterator[tuple[str, dict[str, _typing.Any]]]:
     """Load the files of one config entry as pairs of source and content.
 
@@ -2172,7 +2194,7 @@ def _load_config_entry(
 
     is_production = None
     for path in _find_config_file_paths(
-        entry, config_dir=config_dir, local_overrides=local_overrides
+        entry, config_dir=config_dir, local_overrides=local_overrides, env=env
     ):
         with open(path, "r", encoding="utf-8") as f:
             content = _yaml.load(f, Loader=_yaml.FullLoader) or {}

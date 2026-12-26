@@ -37,6 +37,7 @@ def script():
 def copies(tmp_path, monkeypatch):
     """The copies that the script starts, as names of the databases."""
     monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    monkeypatch.delenv("XDG_CONFIG_HOME", raising=False)
     monkeypatch.delenv("WSJRDP_SCRIPTS_CONFIG", raising=False)
     monkeypatch.delenv("WSJRDP_SCRIPTS_CONFIG_DIR", raising=False)
     monkeypatch.chdir(tmp_path)
