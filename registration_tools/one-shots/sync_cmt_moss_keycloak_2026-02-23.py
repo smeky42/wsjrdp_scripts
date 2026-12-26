@@ -9,21 +9,7 @@ import wsjrdp2027
 _LOGGER = __import__("logging").getLogger(__name__)
 
 
-_EXT_EHOC_USERNAMES = [
-    "ihoefig",
-    "cwindisch",
-    "funger",
-    "pneubauer",
-    "dfritzsche",
-    "cespeter",
-    "eguldenfels",
-    "kwistal",
-    "mgriwatz",
-    "klangenberg",
-    "lriesner",
-    "vreichenspurner",
-    "hrieger",
-]
+_EXT_EHOC_USERNAMES = []
 
 
 def main():
