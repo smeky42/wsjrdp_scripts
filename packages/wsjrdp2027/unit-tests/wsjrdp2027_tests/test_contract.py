@@ -302,7 +302,11 @@ class Test_Contract_Consistency:
         [
             ("confirmed", NO_CONTRACT, "without a contract in force"),
             ("confirmed", ENDED, "without a contract in force"),
-            ("deregistered", IN_FORCE, "with contract_status 'confirmed'"),
+            (
+                "deregistered",
+                IN_FORCE,
+                "with contract_status 'confirmed': not collected",
+            ),
             (
                 "confirmed",
                 {**IN_FORCE, "contract_status": "replacement_pending"},
@@ -311,7 +315,7 @@ class Test_Contract_Consistency:
             (
                 "deregistered",
                 {**IN_FORCE, "contract_status": "replacement_pending"},
-                "with contract_status 'replacement_pending'",
+                "with contract_status 'replacement_pending': not collected",
             ),
             (
                 "registered",
@@ -367,16 +371,30 @@ class Test_Contract_Consistency:
         assert [e.person_id for e in errors] and {e.person_id for e in errors} == {7}
         assert any(problem in e.problem for e in errors), errors
 
-    @pytest.mark.parametrize("status", ["printed", "upload", "deregistration_noted"])
-    def test_a_contract_in_force_with_a_stepped_back_status_is_a_note(self, status):
+    @pytest.mark.parametrize(
+        ("status", "problem"),
+        [
+            (
+                "printed",
+                "contract in force, status 'printed': collected if an amount is open",
+            ),
+            (
+                "upload",
+                "contract in force, status 'upload': collected if an amount is open",
+            ),
+            (
+                "deregistration_noted",
+                "contract in force, deregistration noted: not collected",
+            ),
+        ],
+    )
+    def test_a_contract_in_force_with_another_status_is_a_note(self, status, problem):
         errors, notes = _contract.find_contract_findings(
             [self.person(status, IN_FORCE)]
         )
 
         assert errors == []
-        assert [n.problem for n in notes] == [
-            f"contract in force, status {status!r}: not collected by a selection on status"
-        ]
+        assert [n.problem for n in notes] == [problem]
 
     def test_check_asks_for_approval_only_with_errors(self, monkeypatch):
         class Ctx:
