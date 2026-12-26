@@ -93,9 +93,9 @@ The app owns `comment`, `additional_info`, `contribution_subject_*`, `status`,
 the DATEV / camt / recipient links with their `*_link_meta`, and
 `manually_paid` / `manually_booked`. None of them appears in a diffed value set,
 so a re-import cannot touch them (the plan is column-granular). `fin_account_id`
-is written on INSERT only, `source_file` only on rows that change anyway. What
-an export profile may leave empty is protected on top of that, see the next
-section.
+is written on INSERT and on a stored row that has none, `source_file` only on
+rows that change anyway. What an export profile may leave empty is protected on
+top of that, see the next section.
 
 PROFILE-DEPENDENT COLUMNS
 -------------------------
@@ -174,6 +174,41 @@ from the invoice export and its amount from the balance row it is PAIRED with
 invoice export alone; the balance export listing its rows in another order
 changes nothing about the splits.
 
+EXPENSES WHOSE ID IS NOT IN THE EXPORT
+--------------------------------------
+A stored expense of a reimbursement can have no id, because the Moss API has
+none (except for trips), or an id that Moss changed. Inside its reimbursement,
+each one is matched to an expense of the export whose id is not stored: by the
+content of its bookings, then by its amount, then by its amount and number.
+Expenses that are equal are matched in their order. If one expense is left on
+both sides under the same number, these two are matched with a warning: Moss
+changed its amount. The matched row takes the id of the export. If a stored
+expense is left, the reimbursement is skipped: see SKIPPED TRANSACTIONS. Only a
+stored expense of zero whose number is free stays.
+
+SURPLUS BOOKINGS
+----------------
+An expense can have more stored bookings than the export has. The surplus ones
+are deleted, but only if they come from the Moss API alone (no `source_file`)
+and nothing is linked to them or noted on them. The others are renumbered. The
+same must hold for a booking that only its position tells from a surplus one.
+Otherwise the transaction is skipped, unless the sum of the surplus ones is zero
+and no other booking needs their place.
+
+OVERLAPPING EXPORTS
+-------------------
+Several exports of one kind can be given, and they can overlap. A transaction,
+reimbursement or invoice whose rows are the same in two files is read once. The
+counters that depend on the position in the file are not compared. If the rows
+differ, the transaction is skipped, because no file is known to be the newer.
+
+SKIPPED TRANSACTIONS
+--------------------
+A skipped transaction is logged as a warning, and its stored rows stay as they
+are. All others are imported. A card payment, invoice or top-up is skipped if its
+stored shell expense does not carry its moss_object_uuid. The end of the log lists every skipped one, also
+those of the detail gate and those whose amounts in the export do not add up.
+
 TRANSACTION ID CHANGES
 ----------------------
 Moss export profiles do not agree on the `Transaction ID` of a balance
@@ -181,6 +216,8 @@ movement: the same payout arrives under a different id in another profile.
 `moss_transaction_uuid` is therefore the FIRST id a row was ever seen under and
 is never overwritten; EVERY id it has been seen under is collected in
 `all_moss_transaction_uuids`, so a lookup by any of them still finds the row.
+A stored invoice or reimbursement without a Transaction ID is not paid yet; it
+takes the id and the wallet from the export that carries its payment.
 Before anything is planned, every transaction of the files is resolved against
 the stored rows:
 
@@ -192,14 +229,16 @@ the stored rows:
      a conflict, none means a new transaction.
 
 Anything ambiguous -- a stored row of the wrong type, an id already claimed by
-another row, two records resolving to one row -- is a conflict: each one is
-logged and the run stops with exit code 1 before the first plan. An id that
-merely changed needs no confirmation; it is appended to the array.
+another row, two records resolving to one row -- is a conflict, and every
+transaction of the files that takes part in it is skipped: see SKIPPED
+TRANSACTIONS. An id that merely changed needs no confirmation; it is appended
+to the array.
 
-After the write the run verifies that no id is in two rows' arrays, that every
-row's `moss_transaction_uuid` is in its own array, that every non-reimbursement
-expense carries its transaction's `moss_object_uuid`, and that the sum
-invariant holds for every transaction the run touched.
+After the write the run verifies that no id of a row it touched is in the array
+of another row, that every row's `moss_transaction_uuid` is in its own array,
+that every non-reimbursement expense it touched carries its transaction's
+`moss_object_uuid`, and that the sum invariant holds for every transaction the
+run touched.
 
 Moss CSV format: ";" separated, "." as the decimal point, UTF-8 with a BOM --
 the exact opposite of the DATEV Buchungsstapel (cp1252, German decimals). The
@@ -1115,8 +1154,62 @@ def _without_payout_details(rows: list[dict]) -> bool:
     )
 
 
+#: The column that names what the rows of an export belong to.
+_GROUP_COLUMNS: dict[str, str] = {
+    _KIND_CARD: "Transaction ID",
+    _KIND_BALANCE: "Transaction ID",
+    _KIND_REIMBURSEMENT: "Unique Reimbursement ID",
+    _KIND_INVOICE: "Invoice ID",
+}
+
+#: Counters that depend on the position of a row in its file.
+_POSITION_COLUMNS = frozenset(
+    {"Row Number", "Ordinal", "Reimbursement Ordinal", "Unique Item Number"}
+)
+
+
+def _without_repeated_groups(
+    rows: list[dict], group_column: str, seen: dict[str, list]
+) -> list[dict]:
+    """The rows of one file without the groups that an earlier file has with
+    the same content. `seen` collects the groups of the files.
+
+    >>> seen = {}
+    >>> first = [{"ID": "a", "Row Number": "1", "X": "1"}]
+    >>> len(_without_repeated_groups(first, "ID", seen))
+    1
+    >>> second = [
+    ...     {"ID": "b", "Row Number": "1", "X": "1"},
+    ...     {"ID": "a", "Row Number": "2", "X": "1"},
+    ... ]
+    >>> [row["ID"] for row in _without_repeated_groups(second, "ID", seen)]
+    ['b']
+    >>> changed = [{"ID": "a", "Row Number": "1", "X": "2"}]
+    >>> len(_without_repeated_groups(changed, "ID", seen))
+    1
+    """
+    groups: dict[str, list[dict]] = _collections.defaultdict(list)
+    for row in rows:
+        groups[(row.get(group_column) or "").strip()].append(
+            {
+                column: value
+                for column, value in row.items()
+                if column not in _POSITION_COLUMNS
+            }
+        )
+    groups.pop("", None)
+    repeated = {key for key, group in groups.items() if group in seen.get(key, ())}
+    for key, group in groups.items():
+        if key not in repeated:
+            seen.setdefault(key, []).append(group)
+    return [
+        row for row in rows if (row.get(group_column) or "").strip() not in repeated
+    ]
+
+
 def _read_all(paths: list[str]) -> dict[str, list[dict]]:
     by_kind: dict[str, list[dict]] = {}
+    seen: dict[str, dict[str, list]] = _collections.defaultdict(dict)
     for raw_path in paths:
         path = _pathlib.Path(raw_path)
         rows = _read_csv(path)
@@ -1133,10 +1226,28 @@ def _read_all(paths: list[str]) -> dict[str, list[dict]]:
                 "payment_date is not imported for reimbursements and invoices.",
                 path.name,
             )
+        new_rows = _without_repeated_groups(rows, _GROUP_COLUMNS[kind], seen[kind])
+        if len(new_rows) < len(rows):
+            _LOGGER.info(
+                "%s: %d rows are the same in an earlier file and are read once.",
+                path.name,
+                len(rows) - len(new_rows),
+            )
+        rows = new_rows
         for row in rows:
             row["__source_file__"] = path.name
         by_kind.setdefault(kind, []).extend(rows)
         _LOGGER.info("%s: %d rows (%s export).", path.name, len(rows), kind)
+    for kind, groups in seen.items():
+        different = sum(1 for versions in groups.values() if len(versions) > 1)
+        if different:
+            _LOGGER.warning(
+                "%s exports: the rows of %d %s(s) differ between the files; "
+                "their transactions are skipped.",
+                kind,
+                different,
+                _GROUP_COLUMNS[kind],
+            )
     return by_kind
 
 
@@ -2074,10 +2185,12 @@ def _detail_exchange_rate(kind: str, detail, transaction: dict):
     return _foreign_rate(head, transaction) if head else None
 
 
-def _build_records(by_kind: dict[str, list[dict]]):
+def _build_records(by_kind: dict[str, list[dict]], skipped: list[str]):
     """The records of all three levels, plus one pairing per invoice and one
     per reimbursement -- what the second pass finishes and reports once the
-    stored state is readable. Nothing here touches the database."""
+    stored state is readable. Nothing here touches the database.
+
+    `skipped` collects the transactions that the detail gate refuses."""
     transactions: list[dict] = []
     expenses: list[dict] = []
     bookings: list[dict] = []
@@ -2093,7 +2206,7 @@ def _build_records(by_kind: dict[str, list[dict]]):
             target.extend(produced)
 
     if _KIND_BALANCE in by_kind:
-        *balance, skipped, invoice_pairings, reimbursement_pairings = _balance_records(
+        *balance, refused, invoice_pairings, reimbursement_pairings = _balance_records(
             by_kind[_KIND_BALANCE],
             _reimbursement_expenses(by_kind.get(_KIND_REIMBURSEMENT, [])),
             _invoice_lines(by_kind.get(_KIND_INVOICE, [])),
@@ -2103,23 +2216,29 @@ def _build_records(by_kind: dict[str, list[dict]]):
         )
         for target, produced in zip((transactions, expenses, bookings), balance):
             target.extend(produced)
-        for reason in skipped:
+        for reason in refused:
             _LOGGER.warning("detail gate -- SKIPPED %s", reason)
-        if skipped:
+        if refused:
             _LOGGER.warning(
                 "%d transaction(s) skipped by the detail gate; everything else is imported.",
-                len(skipped),
+                len(refused),
             )
+        skipped += refused
     return transactions, expenses, bookings, invoice_pairings, reimbursement_pairings
 
 
 # ===================================================== invariant & planning
 
 
-def _verify_sum_invariant(transactions, expenses, bookings) -> None:
-    """transaction total == SUM(its expenses) == SUM(its bookings), checked
-    before anything is written. The importer never INTRODUCES an inconsistency,
-    even though it tolerates one that other actions left behind."""
+def _skip_inconsistent_transactions(
+    transactions: list[dict],
+    expenses: list[dict],
+    bookings: list[dict],
+    skipped: list[str],
+) -> None:
+    """Skip the transactions whose total is not the sum of their expenses and
+    the sum of their bookings, and those with a row that occurs twice: if two
+    exports disagree about a row, it doubles the total AND its parts."""
     expense_sums: dict[str, _decimal.Decimal] = _collections.defaultdict(
         _decimal.Decimal
     )
@@ -2131,25 +2250,23 @@ def _verify_sum_invariant(transactions, expenses, bookings) -> None:
     for row in bookings:
         booking_sums[row["_transaction_ref"]] += row["signed_base_amount"] or 0
 
-    broken = [
-        row
-        for row in transactions
-        if row["signed_total_base_amount"] != expense_sums[row["_transaction_ref"]]
-        or row["signed_total_base_amount"] != booking_sums[row["_transaction_ref"]]
-    ]
-    if broken:
-        for row in broken[:10]:
-            uuid = row["_transaction_ref"]
-            _LOGGER.error(
-                "sum invariant: %s total=%s expenses=%s bookings=%s",
-                uuid,
-                row["signed_total_base_amount"],
-                expense_sums[uuid],
-                booking_sums[uuid],
+    seen = _collections.Counter(
+        (row["_transaction_ref"], str(row["_expense_ref"]), row["sub_row_number"])
+        for row in bookings
+    )
+    repeated = {key[0] for key, count in seen.items() if count > 1}
+    reasons: dict[str, str] = {}
+    for row in transactions:
+        ref = row["_transaction_ref"]
+        total = row["signed_total_base_amount"]
+        if ref in repeated:
+            reasons[ref] = "a row occurs twice, the given exports disagree about it"
+        elif total != expense_sums[ref] or total != booking_sums[ref]:
+            reasons[ref] = (
+                f"the export is inconsistent: total {total}, expenses "
+                f"{expense_sums[ref]}, bookings {booking_sums[ref]}"
             )
-        raise SystemExit(
-            f"sum invariant violated for {len(broken)} transaction(s); nothing written"
-        )
+    _skip_transactions(reasons, transactions, expenses, bookings, skipped)
     _LOGGER.info(
         "Sum invariant holds for all %d transactions (%d expenses, %d bookings).",
         len(transactions),
@@ -2183,6 +2300,8 @@ class _StoredTransaction:
     type: str
     object_uuid: _uuid.UUID
     all_transaction_uuids: tuple[_uuid.UUID, ...]
+    has_transaction_uuid: bool
+    has_wallet: bool
     booking_date: _datetime.date | None
     signed_total_base_amount: _decimal.Decimal | None
 
@@ -2197,6 +2316,8 @@ class _StoredIndex:
     by_object: dict[str, _StoredTransaction]
     by_any_id: dict[str, _StoredTransaction]
     top_ups: dict[tuple, list[_StoredTransaction]]
+    #: The rows that share a Transaction ID with another row.
+    sharing_ids: set[int]
 
 
 @_dataclasses.dataclass(frozen=True, kw_only=True)
@@ -2208,6 +2329,8 @@ class _Resolved:
     status: str
     kind: str
     appends_id: bool
+    needs_transaction_uuid: bool
+    needs_wallet: bool
 
 
 # ------------------------------------------------------- the schema contract
@@ -2320,7 +2443,8 @@ def _load_stored_transactions(connection) -> list[_StoredTransaction]:
     with connection.cursor() as cursor:
         cursor.execute(
             "SELECT id, type, moss_object_uuid, moss_transaction_uuid, "
-            "all_moss_transaction_uuids, booking_date, signed_total_base_amount "
+            "all_moss_transaction_uuids, booking_date, signed_total_base_amount, "
+            "fin_account_id "
             "FROM moss_transactions"
         )
         return [
@@ -2328,7 +2452,11 @@ def _load_stored_transactions(connection) -> list[_StoredTransaction]:
                 id=row[0],
                 type=row[1],
                 object_uuid=row[2],
-                all_transaction_uuids=(row[3], *(row[4] or ())),
+                all_transaction_uuids=tuple(
+                    seen for seen in (row[3], *(row[4] or ())) if seen is not None
+                ),
+                has_transaction_uuid=row[3] is not None,
+                has_wallet=row[7] is not None,
                 booking_date=row[5],
                 signed_total_base_amount=row[6],
             )
@@ -2352,25 +2480,32 @@ def _top_up_match_key(booking_date, amount) -> tuple:
     )
 
 
-def _index_stored(
-    stored: list[_StoredTransaction], conflicts: list[str]
-) -> _StoredIndex:
+def _index_stored(stored: list[_StoredTransaction]) -> _StoredIndex:
     by_object: dict[str, _StoredTransaction] = {}
     by_any_id: dict[str, _StoredTransaction] = {}
     top_ups: dict[tuple, list[_StoredTransaction]] = _collections.defaultdict(list)
+    sharing_ids: set[int] = set()
     for row in stored:
         by_object[str(row.object_uuid)] = row
         for seen in row.all_transaction_uuids:
             other = by_any_id.setdefault(str(seen), row)
             if other.id != row.id:
-                conflicts.append(
-                    f"the Transaction ID {seen} is stored on two transactions "
-                    f"({other.object_uuid} and {row.object_uuid})"
+                sharing_ids |= {other.id, row.id}
+                _LOGGER.warning(
+                    "the Transaction ID %s is stored on two transactions (%s and %s).",
+                    seen,
+                    other.object_uuid,
+                    row.object_uuid,
                 )
         if row.type == "MossTopUp":
             key = _top_up_match_key(row.booking_date, row.signed_total_base_amount)
             top_ups[key].append(row)
-    return _StoredIndex(by_object=by_object, by_any_id=by_any_id, top_ups=top_ups)
+    return _StoredIndex(
+        by_object=by_object,
+        by_any_id=by_any_id,
+        top_ups=top_ups,
+        sharing_ids=sharing_ids,
+    )
 
 
 def _resolve_top_up(
@@ -2381,17 +2516,14 @@ def _resolve_top_up(
     row = index.by_any_id.get(csv_id)
     if row is not None:
         if row.type != "MossTopUp":
-            conflicts.append(
-                f"MossTopUp {csv_id}: the transaction stored under that id is a "
-                f"{row.type}"
-            )
+            conflicts.append(f"the transaction stored under that id is a {row.type}")
         return row.object_uuid, row, _STATUS_VIA_ARRAY
     key = _top_up_match_key(record["booking_date"], record["signed_total_base_amount"])
     candidates = index.top_ups.get(key, [])
     if len(candidates) > 1:
         conflicts.append(
-            f"MossTopUp {csv_id}: {len(candidates)} stored top-ups share its "
-            "booking date and amount -- the heuristic cannot decide"
+            f"{len(candidates)} stored top-ups share its booking date and amount "
+            "-- the heuristic cannot decide"
         )
         return _as_uuid(csv_id), None, _STATUS_NEW
     if candidates:
@@ -2422,57 +2554,64 @@ def _resolve_one(record: dict, index: _StoredIndex, conflicts: list[str]):
             else "moss_invoice_uuid"
         )
         object_uuid = record[column]
-        # The paid object identifies the transaction, so a Transaction ID that
-        # belongs to a DIFFERENT transaction is a contradiction, not a change.
-        claimed = index.by_any_id.get(csv_id)
-        if claimed is not None and str(claimed.object_uuid) != str(object_uuid):
-            conflicts.append(
-                f"{kind} {object_uuid}: its Transaction ID {csv_id} is stored on "
-                f"the transaction {claimed.object_uuid}"
-            )
+    # The paid object identifies the transaction, so a Transaction ID that
+    # belongs to a DIFFERENT transaction is a contradiction, not a change.
+    claimed = index.by_any_id.get(csv_id)
+    if claimed is not None and str(claimed.object_uuid) != str(object_uuid):
+        conflicts.append(
+            f"its Transaction ID is stored on the transaction {claimed.object_uuid}"
+        )
     row = index.by_object.get(str(object_uuid))
     if row is None:
         return object_uuid, None, _STATUS_NEW
     if row.type != kind:
-        conflicts.append(
-            f"{kind} {object_uuid}: the stored transaction is a {row.type}"
-        )
+        conflicts.append(f"the stored transaction {object_uuid} is a {row.type}")
     return object_uuid, row, _STATUS_MATCHED
 
 
+def _skip_repeated_ids(
+    transactions: list[dict],
+    expenses: list[dict],
+    bookings: list[dict],
+    skipped: list[str],
+) -> None:
+    """Skip the transactions whose Transaction ID occurs in two exports."""
+    seen = _collections.Counter(row["_transaction_ref"] for row in transactions)
+    _skip_transactions(
+        {
+            csv_id: "the Transaction ID occurs in two of the given exports"
+            for csv_id, count in seen.items()
+            if count > 1
+        },
+        transactions,
+        expenses,
+        bookings,
+        skipped,
+    )
+
+
 def _resolve_transactions(
-    transactions: list[dict], stored: list[_StoredTransaction]
+    transactions: list[dict],
+    expenses: list[dict],
+    bookings: list[dict],
+    stored: list[_StoredTransaction],
+    skipped: list[str],
 ) -> dict[str, _Resolved]:
-    """CSV Transaction ID -> identity, for every L1 record. Every conflict is
-    logged and the run then stops: an ambiguous identity is never guessed at,
-    and at this point nothing has been planned."""
-    conflicts: list[str] = []
-    index = _index_stored(stored, conflicts)
+    """CSV Transaction ID -> identity, for every L1 record. A transaction with
+    a conflict is skipped: an ambiguous identity is never guessed at."""
+    conflicts: dict[str, list[str]] = _collections.defaultdict(list)
+    index = _index_stored(stored)
     resolved: dict[str, _Resolved] = {}
-    claimed_rows: dict[int, str] = {}
-    claimed_new: dict[str, str] = {}
+    claims: dict[str, list[str]] = _collections.defaultdict(list)
     for record in transactions:
         csv_id = record["_transaction_ref"]
-        if csv_id in resolved:
-            conflicts.append(
-                f"the Transaction ID {csv_id} occurs in two of the given exports"
-            )
-            continue
-        object_uuid, row, status = _resolve_one(record, index, conflicts)
-        if row is None:
-            first = claimed_new.setdefault(str(object_uuid), csv_id)
-            if first != csv_id:
-                conflicts.append(
-                    f"two new transactions share the identity {object_uuid} "
-                    f"(Transaction IDs {first} and {csv_id})"
-                )
-        else:
-            first = claimed_rows.setdefault(row.id, csv_id)
-            if first != csv_id:
-                conflicts.append(
-                    f"the stored transaction {object_uuid} is claimed by two "
-                    f"Transaction IDs ({first} and {csv_id})"
-                )
+        found: list[str] = []
+        object_uuid, row, status = _resolve_one(record, index, found)
+        if row is not None and row.id in index.sharing_ids:
+            found.append("a Transaction ID of it is stored on two transactions")
+        if found:
+            conflicts[csv_id] += found
+        claims[str(object_uuid)].append(csv_id)
         resolved[csv_id] = _Resolved(
             object_uuid=object_uuid,
             stored_id=None if row is None else row.id,
@@ -2480,15 +2619,25 @@ def _resolve_transactions(
             kind=record["type"],
             appends_id=row is not None
             and _as_uuid(csv_id) not in row.all_transaction_uuids,
+            needs_transaction_uuid=row is None or not row.has_transaction_uuid,
+            needs_wallet=row is not None and not row.has_wallet,
         )
-    if conflicts:
-        for line in dict.fromkeys(conflicts):
-            _LOGGER.error("identity conflict -- %s", line)
-        _LOGGER.error(
-            "%d identity conflict(s); nothing planned, nothing written.",
-            len(conflicts),
-        )
-        raise SystemExit(1)
+    for object_uuid, csv_ids in claims.items():
+        if len(csv_ids) > 1:
+            for csv_id in csv_ids:
+                conflicts[csv_id].append(
+                    f"{len(csv_ids)} transactions of the exports have the "
+                    f"identity {object_uuid}"
+                )
+    _skip_transactions(
+        {csv_id: "; ".join(reasons) for csv_id, reasons in conflicts.items()},
+        transactions,
+        expenses,
+        bookings,
+        skipped,
+    )
+    for csv_id in conflicts:
+        del resolved[csv_id]
     _log_resolution_summary(resolved)
     return resolved
 
@@ -2506,6 +2655,12 @@ def _log_resolution_summary(resolved: dict[str, _Resolved]) -> None:
             kind,
             ", ".join(f"{status} {counts[status]}" for status in _STATUSES),
         )
+    without_wallet = sum(1 for entry in resolved.values() if entry.needs_wallet)
+    if without_wallet:
+        _LOGGER.info(
+            "%d stored transaction(s) have no wallet yet; they get it.",
+            without_wallet,
+        )
     _LOGGER.info(
         "%d transaction(s) resolved; %d Transaction ID(s) not yet in the stored "
         "array (they are appended).",
@@ -2520,14 +2675,17 @@ def _apply_resolution(
     expenses: list[dict],
     bookings: list[dict],
     source_files: dict[str, str | None],
+    *,
+    wallet_id: int | None,
 ) -> dict[str, str | None]:
     """Rewrite the records with the resolved identity and return the provenance
     keyed by it.
 
-    L1 gets its key `moss_object_uuid` and, on an EXISTING row, loses
-    `moss_transaction_uuid`: the first id a row was seen under stays what it
-    is. Every record collects its CSV id in `all_moss_transaction_uuids`, where
-    an already stored id produces no delta at all. The shell expense of a card,
+    L1 gets its key `moss_object_uuid` and, on a stored row that has one, loses
+    `moss_transaction_uuid`: the first id a row was seen under stays what it is.
+    A stored row without a wallet gets it: the export contains its payment.
+    Every record collects its CSV id in `all_moss_transaction_uuids`, where an
+    already stored id produces no delta at all. The shell expense of a card,
     invoice or top-up follows the identity, and every cross-level reference is
     re-pointed from the CSV id to it."""
     origin: dict[str, str | None] = {}
@@ -2536,8 +2694,10 @@ def _apply_resolution(
         csv_id = row["_transaction_ref"]
         entry = resolved[csv_id]
         row["moss_object_uuid"] = entry.object_uuid
-        if entry.stored_id is not None:
+        if not entry.needs_transaction_uuid:
             row.pop("moss_transaction_uuid", None)
+        if entry.needs_wallet and wallet_id is not None:
+            row["fin_account_id"] = wallet_id
         row["all_moss_transaction_uuids"] = wsjrdp2027.PgArray(
             [csv_id],
             wsjrdp2027.ArrayElementType.UUID,
@@ -2764,6 +2924,302 @@ def _resolve_reimbursement_pairings(
     for reimbursement in pairings:
         _report_reimbursement_pairing(reimbursement)
         _report_expense_number_change(reimbursement, stored)
+
+
+# ==================================================== expenses under another id
+
+
+@_dataclasses.dataclass(frozen=True)
+class _ExpenseMatch:
+    """A stored expense whose id is not in the export, and the id it takes."""
+
+    expense_id: int
+    transaction_id: int
+    moss_expense_uuid: str
+
+
+def _match_by_key(stored: dict, incoming: dict) -> dict:
+    """{stored id -> incoming id} for the keys that occur equally often on both
+    sides. Both sides are {id -> key} in their expense order.
+
+    >>> _match_by_key({1: "a", 2: "b"}, {"x": "b", "y": "a"})
+    {1: 'y', 2: 'x'}
+    >>> _match_by_key({1: "a", 2: "a"}, {"x": "a", "y": "a"})
+    {1: 'x', 2: 'y'}
+    >>> _match_by_key({1: "a", 2: "a"}, {"x": "a", "y": "b"})
+    {}
+    """
+    stored_by_key = _collections.defaultdict(list)
+    for row_id, key in stored.items():
+        stored_by_key[key].append(row_id)
+    incoming_by_key = _collections.defaultdict(list)
+    for row_id, key in incoming.items():
+        incoming_by_key[key].append(row_id)
+    return {
+        stored_id: incoming_id
+        for key, stored_ids in stored_by_key.items()
+        if len(stored_ids) == len(incoming_by_key.get(key, ()))
+        for stored_id, incoming_id in zip(stored_ids, incoming_by_key[key])
+    }
+
+
+def _splits_key(bookings) -> frozenset:
+    """The splits of an expense as a key that does not depend on their order."""
+    return frozenset(_collections.Counter(map(_split_identity, bookings)).items())
+
+
+def _match_expenses(stored: list[dict], incoming: list[dict]) -> dict[int, str]:
+    """{stored expense id -> moss_expense_uuid of the export} inside ONE
+    reimbursement: by the bookings, then by the amount, then by the amount and
+    the expense number.
+
+    >>> def expense(id, *amounts, account="61000", number=1):
+    ...     bookings = [
+    ...         {"account_number": account, "signed_base_amount": amount}
+    ...         for amount in amounts
+    ...     ]
+    ...     return {
+    ...         "id": id,
+    ...         "number": number,
+    ...         "amount": sum(amounts),
+    ...         "bookings": bookings,
+    ...     }
+    >>> _match_expenses(
+    ...     [expense(1, 4), expense(2, 4, 5)],
+    ...     [expense("b", 5, 4), expense("a", 4, account="62000")],
+    ... )
+    {2: 'b', 1: 'a'}
+    >>> _match_expenses(
+    ...     [expense(1, 4), expense(2, 9, number=2)],
+    ...     [expense("a", 4), expense("b", 4, number=2)],
+    ... )
+    {1: 'a'}
+    """
+    matches: dict[int, str] = {}
+    for key in (
+        lambda row: _splits_key(row["bookings"]),
+        lambda row: row["amount"],
+        lambda row: (row["number"], row["amount"]),
+    ):
+        taken = set(matches.values())
+        matches |= _match_by_key(
+            {row["id"]: key(row) for row in stored if row["id"] not in matches},
+            {row["id"]: key(row) for row in incoming if row["id"] not in taken},
+        )
+    return matches
+
+
+def _stored_expenses(connection, object_uuids) -> dict[str, list[dict]]:
+    """The stored expenses with their bookings, by the moss_object_uuid of
+    their reimbursement and in expense order."""
+    with connection.cursor() as cursor:
+        cursor.execute(
+            "SELECT t.moss_object_uuid, t.id, e.id, e.moss_expense_uuid,"
+            " e.expense_number, e.signed_expense_base_amount,"
+            " b.id, b.cost_center_number, b.account_number, b.signed_base_amount"
+            " FROM moss_expenses e"
+            " JOIN moss_transactions t ON t.id = e.moss_transaction_id"
+            " LEFT JOIN moss_bookings b ON b.moss_expense_id = e.id"
+            " WHERE e.type = 'MossReimbursementExpense'"
+            " AND t.moss_object_uuid = ANY(%s)"
+            " ORDER BY t.id, e.expense_number, b.sub_row_number",
+            (object_uuids,),
+        )
+        rows = cursor.fetchall()
+    expenses: dict[int, dict] = {}
+    stored: dict[str, list[dict]] = _collections.defaultdict(list)
+    for object_uuid, transaction_id, expense_id, uuid, number, amount, *booking in rows:
+        if expense_id not in expenses:
+            expenses[expense_id] = {
+                "id": expense_id,
+                "transaction_id": transaction_id,
+                "moss_expense_uuid": None if uuid is None else str(uuid),
+                "number": number,
+                "amount": amount,
+                "bookings": [],
+            }
+            stored[str(object_uuid)].append(expenses[expense_id])
+        booking_id, *split = booking
+        if booking_id is not None:
+            names = ("cost_center_number", "account_number", "signed_base_amount")
+            expenses[expense_id]["bookings"].append(dict(zip(names, split)))
+    return dict(stored)
+
+
+def _skip_transactions(
+    reasons: dict[str, str],
+    transactions: list[dict],
+    expenses: list[dict],
+    bookings: list[dict],
+    skipped: list[str],
+) -> None:
+    """Remove the transactions {_transaction_ref -> reason} from the records of
+    all three levels, warn about each one and add it to `skipped`."""
+    for row in transactions:
+        transaction_ref = str(row["_transaction_ref"])
+        if transaction_ref in reasons:
+            line = f"{transaction_ref} ({row['type']}): {reasons[transaction_ref]}"
+            _LOGGER.warning("SKIPPED %s", line)
+            skipped.append(line)
+    for records in (transactions, expenses, bookings):
+        records[:] = [
+            row for row in records if str(row["_transaction_ref"]) not in reasons
+        ]
+
+
+def _log_skipped(skipped: list[str]) -> None:
+    if not skipped:
+        return
+    _LOGGER.warning("%d transaction(s) skipped, not imported:", len(skipped))
+    for line in skipped:
+        _LOGGER.warning("  %s", line)
+
+
+def _skip_wrong_shell_ids(
+    connection,
+    transactions: list[dict],
+    expenses: list[dict],
+    bookings: list[dict],
+    skipped: list[str],
+) -> None:
+    """Skip the transactions whose stored shell expense does not carry their
+    moss_object_uuid, and those whose moss_object_uuid the shell expense of
+    another transaction carries."""
+    object_uuids = [_as_uuid(row["_transaction_ref"]) for row in transactions]
+    with connection.cursor() as cursor:
+        cursor.execute(
+            "SELECT t.moss_object_uuid, e.moss_expense_uuid FROM moss_expenses e"
+            " JOIN moss_transactions t ON t.id = e.moss_transaction_id"
+            " WHERE e.type <> 'MossReimbursementExpense'"
+            " AND e.moss_expense_uuid IS DISTINCT FROM t.moss_object_uuid"
+            " AND (t.moss_object_uuid = ANY(%s) OR e.moss_expense_uuid = ANY(%s))",
+            (object_uuids, object_uuids),
+        )
+        wrong = cursor.fetchall()
+    reasons: dict[str, str] = {}
+    for object_uuid, expense_uuid in wrong:
+        reasons[str(object_uuid)] = (
+            f"its stored expense has the id {expense_uuid}, not that of the transaction"
+        )
+        reasons.setdefault(
+            str(expense_uuid),
+            f"the stored expense of the transaction {object_uuid} has its id",
+        )
+    _skip_transactions(reasons, transactions, expenses, bookings, skipped)
+
+
+def _match_expenses_under_another_id(
+    connection,
+    transactions: list[dict],
+    expenses: list[dict],
+    bookings: list[dict],
+    skipped: list[str],
+) -> list[_ExpenseMatch]:
+    """The new id of every stored expense whose id is not in the export. Reads
+    only. A reimbursement with expenses that cannot be matched is skipped."""
+    records: dict[str, list[dict]] = _collections.defaultdict(list)
+    for row in expenses:
+        if row["type"] == "MossReimbursementExpense":
+            records[str(row["_transaction_ref"])].append(row)
+    exported = {
+        str(row["moss_expense_uuid"]) for rows in records.values() for row in rows
+    }
+    known = _stored_expense_numbers(connection, sorted(exported))
+    splits: dict[str, list[dict]] = _collections.defaultdict(list)
+    for row in bookings:
+        splits[str(row["_expense_ref"])].append(row)
+    matches: list[_ExpenseMatch] = []
+    changed = 0
+    reasons: dict[str, str] = {}
+    stored = _stored_expenses(
+        connection, [_as_uuid(object_uuid) for object_uuid in records]
+    )
+    for object_uuid, stored_rows in stored.items():
+        rows = [row for row in stored_rows if row["moss_expense_uuid"] not in exported]
+        incoming: list[dict] = [
+            {
+                "id": str(row["moss_expense_uuid"]),
+                "number": row["expense_number"],
+                "amount": row["signed_expense_base_amount"],
+                "bookings": splits[str(row["moss_expense_uuid"])],
+            }
+            for row in sorted(
+                records[object_uuid], key=lambda row: row["expense_number"]
+            )
+            if str(row["moss_expense_uuid"]) not in known
+        ]
+        if not incoming:
+            # An expense of zero does not change the sum. It can stay if no
+            # other expense needs its number.
+            numbers = {row["expense_number"] for row in records[object_uuid]}
+            rows = [
+                row
+                for row in rows
+                if row["moss_expense_uuid"] is None
+                or row["amount"] != 0
+                or row["number"] in numbers
+            ]
+        found = _match_expenses(rows, incoming)
+        left = [row for row in rows if row["id"] not in found]
+        free = [row for row in incoming if row["id"] not in found.values()]
+        if len(left) == 1 and len(free) == 1 and left[0]["number"] == free[0]["number"]:
+            found[left[0]["id"]] = free[0]["id"]
+            _LOGGER.warning(
+                "reimbursement %s: a stored expense of %s is matched to the only "
+                "expense left in the export, %s of %s.",
+                object_uuid,
+                left[0]["amount"],
+                free[0]["id"],
+                free[0]["amount"],
+            )
+        elif left:
+            reasons[object_uuid] = (
+                f"{len(left)} stored expense(s) match no expense of the export"
+            )
+            continue
+        for row in rows:
+            matches.append(
+                _ExpenseMatch(row["id"], row["transaction_id"], found[row["id"]])
+            )
+            if row["moss_expense_uuid"] is not None:
+                changed += 1
+                _LOGGER.info(
+                    "reimbursement %s: the id of an expense changed from %s to %s.",
+                    object_uuid,
+                    row["moss_expense_uuid"],
+                    found[row["id"]],
+                )
+    _skip_transactions(reasons, transactions, expenses, bookings, skipped)
+    if matches:
+        _LOGGER.info(
+            "%d stored expense(s) take their id from the export: %d had none, "
+            "%d had another one.",
+            len(matches),
+            len(matches) - changed,
+            changed,
+        )
+    return matches
+
+
+def _set_expense_uuids(
+    connection, matches: list[_ExpenseMatch], now, *, no_updated_at: bool = False
+) -> set[int]:
+    """Write the ids of the export on the matched expenses. Returns the
+    transactions they belong to."""
+    with connection.cursor() as cursor:
+        cursor.executemany(
+            "UPDATE moss_expenses SET moss_expense_uuid = %s,"
+            " updated_at = COALESCE(%s, updated_at) WHERE id = %s",
+            [
+                (
+                    match.moss_expense_uuid,
+                    None if no_updated_at else now,
+                    match.expense_id,
+                )
+                for match in matches
+            ],
+        )
+    return {match.transaction_id for match in matches}
 
 
 # ===================================================== planning & applying
@@ -3239,7 +3695,7 @@ def _renumber_reordered_splits(
         # recomputed L3 plan below wants anyway.
         cursor.execute(f"SET CONSTRAINTS {_SUB_ROW_CONSTRAINT} IMMEDIATE")
     _LOGGER.info(
-        "Renumbered %d booking row(s) in %d expense(s) whose splits Moss reordered.",
+        "Renumbered %d booking row(s) in %d expense(s).",
         len(moves),
         len(reorders),
     )
@@ -3274,6 +3730,213 @@ def _apply_split_reorders(
     return replanned, renumbered
 
 
+# ======================================================== surplus bookings
+
+
+def _surplus_splits(stored: list[tuple], incoming: list[tuple]):
+    """(the surplus sub-row numbers, {stored -> new sub-row number} of the
+    others, the numbers paired only by their order) of an expense whose stored
+    splits do not fit those of the export.
+
+    Both sides are (sub-row number, identity) pairs, and the identity ends with
+    the amount. Splits are paired by identity, then by amount, then by number.
+    Of equal ones, the first in `stored` is kept.
+
+    >>> _surplus_splits([(1, "a"), (2, "x"), (3, "b")], [(1, "a"), (2, "b")])
+    ([2], {3: 2}, [])
+    >>> _surplus_splits([(1, "a"), (2, "a")], [(1, "a")])
+    ([2], {}, [])
+    >>> _surplus_splits([(1, "a"), (2, "b"), (3, "c")], [(1, "a"), (2, "d")])
+    ([3], {}, [2])
+    >>> _surplus_splits([(1, ("x", 3)), (2, ("y", 5))], [(1, ("z", 5))])
+    ([1], {2: 1}, [])
+    >>> _surplus_splits([(2, "a")], [(1, "a")])
+    ([], {2: 1}, [])
+    >>> _surplus_splits([(2, "b"), (1, "a")], [(1, "d")])
+    ([2], {}, [1])
+    """
+    left = list(stored)
+    wanted = list(incoming)
+    kept: dict[int, int] = {}
+    for key in (lambda split: split[1], lambda split: split[1][-1]):
+        for target in list(wanted):
+            found = next((row for row in left if key(row) == key(target)), None)
+            if found is not None:
+                kept[found[0]] = target[0]
+                left.remove(found)
+                wanted.remove(target)
+    left.sort(key=lambda split: split[0])
+    guessed = {old: new for (old, _), (new, _) in zip(left, wanted)}
+    left = left[len(wanted) :]
+    return (
+        [number for number, _ in left],
+        {old: new for old, new in (kept | guessed).items() if old != new},
+        list(guessed),
+    )
+
+
+def _deletable_bookings(connection, expense_ids: list[int]) -> set[int]:
+    """The bookings of the given expenses that only the API knows and that
+    nothing is linked to or noted on."""
+    with connection.cursor() as cursor:
+        cursor.execute(
+            "SELECT b.id FROM moss_bookings b"
+            " WHERE b.moss_expense_id = ANY(%s) AND b.source_file IS NULL"
+            " AND b.expense_datev_booking_id IS NULL"
+            " AND b.contribution_subject_id IS NULL"
+            " AND b.comment = '' AND b.additional_info = '{}'"
+            " AND NOT EXISTS (SELECT 1 FROM accounting_entries a"
+            "  WHERE a.moss_booking_id = b.id)",
+            (expense_ids,),
+        )
+        return {row[0] for row in cursor.fetchall()}
+
+
+@_dataclasses.dataclass(frozen=True)
+class _Surplus:
+    """The surplus bookings of one expense, and how the others move up."""
+
+    booking_ids: tuple[int, ...]
+    amount: _decimal.Decimal
+    deletable: bool
+    reorder: _SplitReorder
+
+
+def _find_surplus_bookings(connection, bookings: list[dict]) -> list[_Surplus]:
+    """The surplus bookings of every expense that has some, and of every
+    expense with a sub-row number that the export does not have. Reads only."""
+    incoming: dict[int, list] = _collections.defaultdict(list)
+    for row in bookings:
+        incoming[row["moss_expense_id"]].append(
+            (int(row["sub_row_number"]), _split_identity(row))
+        )
+    unfit = {
+        expense_id: group
+        for expense_id, group in _stored_splits(connection, set(incoming)).items()
+        if {row["sub_row_number"] for row in group["rows"]}
+        - {number for number, _ in incoming[expense_id]}
+    }
+    if not unfit:
+        return []
+    deletable = _deletable_bookings(connection, list(unfit))
+    found: list[_Surplus] = []
+    for expense_id, group in unfit.items():
+        # Of equal splits, keep the ones that may not be deleted.
+        rows = sorted(group["rows"], key=lambda row: row["id"] in deletable)
+        surplus, moves, guessed = _surplus_splits(
+            [(row["sub_row_number"], row["identity"]) for row in rows],
+            sorted(incoming[expense_id], key=lambda pair: pair[0]),
+        )
+        ids = {row["sub_row_number"]: row["id"] for row in rows}
+        booking_ids = tuple(ids[number] for number in surplus)
+        found.append(
+            _Surplus(
+                booking_ids=booking_ids,
+                amount=sum(
+                    (
+                        row["identity"][2]
+                        for row in group["rows"]
+                        if row["id"] in booking_ids
+                    ),
+                    _decimal.Decimal(0),
+                ),
+                deletable=not surplus
+                or deletable.issuperset(
+                    [*booking_ids, *(ids[number] for number in guessed)]
+                ),
+                reorder=_SplitReorder(
+                    moss_expense_id=expense_id,
+                    moss_expense_uuid=group["uuid"],
+                    kind=group["kind"],
+                    moves=tuple(
+                        (ids[old], old, new) for old, new in sorted(moves.items())
+                    ),
+                    transaction_ids=frozenset(row["transaction_id"] for row in rows),
+                ),
+            )
+        )
+    return found
+
+
+def _deletable_surplus(connection, bookings: list[dict]) -> list[_Surplus]:
+    return [
+        entry
+        for entry in _find_surplus_bookings(connection, bookings)
+        if entry.deletable
+    ]
+
+
+def _skip_protected_surplus(
+    connection,
+    transactions: list[dict],
+    expenses: list[dict],
+    bookings: list[dict],
+    matches: list[_ExpenseMatch],
+    skipped: list[str],
+) -> list[_ExpenseMatch]:
+    """Skip the transactions with surplus bookings that may not be deleted.
+    They can only stay if their sum is zero and no other booking needs their
+    place. Returns the matches of the others."""
+    expense_ids = _expense_ids(connection, matches)
+    stored = [
+        dict(row, moss_expense_id=expense_ids[_expense_key(row)])
+        for row in bookings
+        if _expense_key(row) in expense_ids
+    ]
+    object_uuids = {
+        row["moss_expense_id"]: str(row["_transaction_ref"]) for row in stored
+    }
+    protected = [
+        entry
+        for entry in _find_surplus_bookings(connection, stored)
+        if not entry.deletable and (entry.amount != 0 or entry.reorder.moves)
+    ]
+    counts: _collections.Counter[str] = _collections.Counter()
+    for entry in protected:
+        counts[object_uuids[entry.reorder.moss_expense_id]] += len(entry.booking_ids)
+    _skip_transactions(
+        {
+            object_uuid: (
+                f"{count} stored booking(s) too many, and these or the ones they "
+                "could be mixed up with come from an earlier export, are linked or "
+                "have a note"
+            )
+            for object_uuid, count in counts.items()
+        },
+        transactions,
+        expenses,
+        bookings,
+        skipped,
+    )
+    kept = {str(row["moss_expense_uuid"]) for row in expenses}
+    return [match for match in matches if match.moss_expense_uuid in kept]
+
+
+def _delete_surplus_bookings(
+    connection, bookings: list[dict], now, *, no_updated_at: bool = False
+) -> set[int]:
+    """Delete the surplus bookings and close the gaps they leave. Returns the
+    transactions they belonged to."""
+    found = _deletable_surplus(connection, bookings)
+    if not found:
+        return set()
+    booking_ids = [booking_id for entry in found for booking_id in entry.booking_ids]
+    if booking_ids:
+        with connection.cursor() as cursor:
+            cursor.execute(
+                "DELETE FROM moss_bookings WHERE id = ANY(%s)", (booking_ids,)
+            )
+        _LOGGER.info("Deleted %d surplus booking(s).", len(booking_ids))
+    moved = [entry.reorder for entry in found if entry.reorder.moves]
+    if moved:
+        _renumber_reordered_splits(connection, moved, now, no_updated_at=no_updated_at)
+    return {
+        transaction_id
+        for entry in found
+        for transaction_id in entry.reorder.transaction_ids
+    }
+
+
 def _id_map(connection, table: str, key_columns: list[str]) -> dict:
     """{natural key -> id} of a table, to resolve the surrogate foreign keys.
     Keys are stringified, because uuid/int columns come back typed."""
@@ -3283,6 +3946,13 @@ def _id_map(connection, table: str, key_columns: list[str]) -> dict:
         return {
             tuple(str(part) for part in row[1:]): row[0] for row in cursor.fetchall()
         }
+
+
+def _expense_ids(connection, matches) -> dict:
+    """{moss_expense_uuid of the export -> id} of the stored expenses."""
+    return _id_map(connection, _TABLE_EXPENSES, ["moss_expense_uuid"]) | {
+        (match.moss_expense_uuid,): match.expense_id for match in matches
+    }
 
 
 def _wallet_fin_account_id(connection) -> int | None:
@@ -3336,9 +4006,10 @@ def _post_run_checks(connection, touched: set[int]) -> None:
     failures: list[str] = []
     with connection.cursor() as cursor:
         cursor.execute(
-            "SELECT count(*) FROM (SELECT u FROM (SELECT "
+            "SELECT count(*) FROM (SELECT u FROM (SELECT id, "
             "unnest(all_moss_transaction_uuids) AS u FROM moss_transactions) e "
-            "GROUP BY u HAVING count(*) > 1) s"
+            "GROUP BY u HAVING count(*) > 1 AND bool_or(id = ANY(%s))) s",
+            (sorted(touched),),
         )
         shared = cursor.fetchone()[0]
         if shared:
@@ -3352,7 +4023,8 @@ def _post_run_checks(connection, touched: set[int]) -> None:
 
         cursor.execute(
             "SELECT count(*) FROM moss_transactions "
-            "WHERE NOT (moss_transaction_uuid = ANY (all_moss_transaction_uuids))"
+            "WHERE moss_transaction_uuid IS NOT NULL "
+            "AND NOT (moss_transaction_uuid = ANY (all_moss_transaction_uuids))"
         )
         unlisted = cursor.fetchone()[0]
         if unlisted:
@@ -3365,7 +4037,8 @@ def _post_run_checks(connection, touched: set[int]) -> None:
             "SELECT count(*), count(*) FILTER (WHERE e.moss_expense_uuid "
             "<> t.moss_object_uuid) FROM moss_expenses e "
             "JOIN moss_transactions t ON t.id = e.moss_transaction_id "
-            "WHERE e.type <> 'MossReimbursementExpense'"
+            "WHERE e.type <> 'MossReimbursementExpense' AND t.id = ANY(%s)",
+            (sorted(touched),),
         )
         shells, wrong_shells = cursor.fetchone()
         if wrong_shells:
@@ -3401,7 +4074,7 @@ def _post_run_checks(connection, touched: set[int]) -> None:
         raise SystemExit(1)
     _LOGGER.info(
         "Post-run checks passed: %d transaction(s) with %d Transaction ID(s), "
-        "%d shell expense(s), sum invariant on %d touched transaction(s).",
+        "%d touched shell expense(s), sum invariant on %d touched transaction(s).",
         rows,
         elements,
         shells,
@@ -3439,7 +4112,9 @@ def create_argument_parser():
     return parser
 
 
-def _preview_lower_levels(connection, ctx, known, expenses, bookings) -> None:
+def _preview_lower_levels(
+    connection, ctx, known, expenses, bookings, expense_matches=()
+) -> None:
     """Plan L2 and L3 for the transactions that already exist, report what a
     reorder would renumber and name what is deferred.
 
@@ -3472,7 +4147,14 @@ def _preview_lower_levels(connection, ctx, known, expenses, bookings) -> None:
             "moss_expense_uuid",
             _plannable(ready_expenses, "_transaction_ref"),
         )
-    expense_ids = _id_map(connection, _TABLE_EXPENSES, ["moss_expense_uuid"])
+    if expense_matches:
+        _LOGGER.warning(
+            "%s%d stored expense(s) would take their id from the export; the plan "
+            "above counts them as INSERTs.",
+            label,
+            len(expense_matches),
+        )
+    expense_ids = _expense_ids(connection, expense_matches)
     ready_bookings = []
     for row in bookings:
         key = _expense_key(row)
@@ -3486,6 +4168,15 @@ def _preview_lower_levels(connection, ctx, known, expenses, bookings) -> None:
             )
         )
     if ready_bookings:
+        surplus = _deletable_surplus(connection, ready_bookings)
+        if surplus:
+            _LOGGER.warning(
+                "%s%d surplus booking(s) would be deleted and %d other(s) "
+                "renumbered; the plan below is the one BEFORE that.",
+                label,
+                sum(len(entry.booking_ids) for entry in surplus),
+                sum(len(entry.reorder.moves) for entry in surplus),
+            )
         booking_plan = _plan_for(
             connection,
             ctx,
@@ -3524,21 +4215,36 @@ def main(argv=None):
     )
     out_base = ctx.make_out_path(_SELF_NAME + "_{{ filename_suffix }}")
     ctx.configure_log_file(out_base.with_suffix(".log"))
+    skipped: list[str] = []
+    try:
+        return _run(ctx, skipped)
+    finally:
+        _log_skipped(skipped)
 
+
+def _run(ctx, skipped: list[str]) -> int:
     # Read and check everything first: the database is not touched before the
     # whole four-file picture is consistent.
     by_kind = _read_all(ctx.parsed_args.files)
     transactions, expenses, bookings, invoice_pairings, reimbursement_pairings = (
-        _build_records(by_kind)
+        _build_records(by_kind, skipped)
     )
     if not transactions:
         _LOGGER.warning("No Moss transactions in the given files; nothing to do.")
         return 0
-    _verify_sum_invariant(transactions, expenses, bookings)
+    _skip_repeated_ids(transactions, expenses, bookings, skipped)
+    _skip_inconsistent_transactions(transactions, expenses, bookings, skipped)
     source_files = _source_file_by_transaction(by_kind)
 
     committed = False
-    hitobito_client = ctx.get_hitobito_client(purpose="finance_import")
+    hitobito_client = None
+    if ctx.get_hitobito_api_token("finance_import"):
+        hitobito_client = ctx.get_hitobito_client(purpose="finance_import")
+    else:
+        _LOGGER.warning(
+            "No Hitobito API token for finance_import: "
+            "a committed import will not link internal transfers."
+        )
     with ctx:
         ro_conn = ctx.hitobito_psycopg_connection(read_only=True)
         _require_wagon_schema(ro_conn)
@@ -3546,10 +4252,24 @@ def main(argv=None):
         # WHICH stored row each transaction is -- before any plan, because a
         # Transaction ID that changed would otherwise look like a new row.
         resolved = _resolve_transactions(
-            transactions, _load_stored_transactions(ro_conn)
+            transactions,
+            expenses,
+            bookings,
+            _load_stored_transactions(ro_conn),
+            skipped,
         )
+        wallet_id = _wallet_fin_account_id(ro_conn)
+        if wallet_id is None:
+            _LOGGER.warning(
+                "No Moss wallet fin account found; fin_account_id stays NULL."
+            )
         origin = _apply_resolution(
-            resolved, transactions, expenses, bookings, source_files
+            resolved,
+            transactions,
+            expenses,
+            bookings,
+            source_files,
+            wallet_id=wallet_id,
         )
         # The pairing step that needs the stored bookings, and what an already
         # stored invoice says about the one that was chosen.
@@ -3557,6 +4277,13 @@ def main(argv=None):
         # The same for the reimbursements: which pairing was chosen, and whose
         # expenses come back under other numbers than they are stored with.
         _resolve_reimbursement_pairings(ro_conn, reimbursement_pairings)
+        _skip_wrong_shell_ids(ro_conn, transactions, expenses, bookings, skipped)
+        expense_matches = _match_expenses_under_another_id(
+            ro_conn, transactions, expenses, bookings, skipped
+        )
+        expense_matches = _skip_protected_surplus(
+            ro_conn, transactions, expenses, bookings, expense_matches, skipped
+        )
         _remember_source_files(origin, _TABLE_TRANSACTIONS, transactions)
         _remember_source_files(origin, _TABLE_EXPENSES, expenses)
 
@@ -3574,7 +4301,7 @@ def main(argv=None):
         # up front is therefore possible only for already-known transactions --
         # which every run does here, before it decides anything.
         known = _id_map(ro_conn, _TABLE_TRANSACTIONS, ["moss_object_uuid"])
-        _preview_lower_levels(ro_conn, ctx, known, expenses, bookings)
+        _preview_lower_levels(ro_conn, ctx, known, expenses, bookings, expense_matches)
 
         if ctx.dry_run:
             _LOGGER.warning("[--dry-run] Nothing applied.")
@@ -3589,11 +4316,6 @@ def main(argv=None):
         # Carried down to every place that writes a timestamp: the three plan
         # applies and the renumbering of reordered splits.
         no_updated_at = ctx.parsed_args.no_updated_at
-        wallet_id = _wallet_fin_account_id(rw_conn)
-        if wallet_id is None:
-            _LOGGER.warning(
-                "No Moss wallet fin account found; fin_account_id stays NULL."
-            )
         _apply(
             transaction_plan,
             rw_conn,
@@ -3607,6 +4329,9 @@ def main(argv=None):
         for row in expenses:
             row["moss_transaction_id"] = transaction_ids[_transaction_key(row)]
         expense_owners = _owner_ids(expenses, _TABLE_EXPENSES)
+        matched = _set_expense_uuids(
+            rw_conn, expense_matches, ctx.start_time, no_updated_at=no_updated_at
+        )
         # Planned again rather than taken from the preview: that plan predates
         # the L1 apply above and the parent ids it created, and it was built on
         # the read-only connection.
@@ -3632,6 +4357,9 @@ def main(argv=None):
             row["moss_transaction_id"] = transaction_ids[_transaction_key(row)]
         _remember_source_files(origin, _TABLE_BOOKINGS, bookings)
         booking_owners = _owner_ids(bookings, _TABLE_BOOKINGS)
+        reduced = _delete_surplus_bookings(
+            rw_conn, bookings, ctx.start_time, no_updated_at=no_updated_at
+        )
         booking_plan = _plan_for(
             rw_conn,
             ctx,
@@ -3665,6 +4393,8 @@ def main(argv=None):
                 (expense_plan, expense_owners, _TABLE_EXPENSES),
                 (booking_plan, booking_owners, _TABLE_BOOKINGS),
             )
+            | matched
+            | reduced
             | renumbered,
         )
 
@@ -3677,7 +4407,7 @@ def main(argv=None):
             rw_conn.commit()
             committed = True
 
-    if committed:
+    if committed and hitobito_client:
         try:
             hitobito_client.link_internal_transfers()
         except Exception as exc:
@@ -3686,6 +4416,11 @@ def main(argv=None):
                 str(exc),
                 exc_info=exc,
             )
+    elif committed:
+        _LOGGER.warning(
+            "Internal transfers are not linked in Hitobito: "
+            "no API token, set hitobito_api_token_finance_import."
+        )
     return 0
 
 

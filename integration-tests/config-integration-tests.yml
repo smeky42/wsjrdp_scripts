@@ -9,7 +9,11 @@ db_username: "hitobito"
 db_password: "hitobito"
 db_name: "hitobito_wsjrdp_scripts_integration_testing"
 
-hitobito_url: "http://localhost:3000"
+# No test may talk to a real server. Without these keys, the URLs of
+# production are the default.
+hitobito_url: "http://hitobito.invalid"
+hitobito_api_token: "test-token"
+helpdesk_url: "http://helpdesk.invalid"
 
 smtp_server: "localhost"
 smtp_port: 2025
