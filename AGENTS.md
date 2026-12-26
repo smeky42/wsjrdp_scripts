@@ -299,10 +299,18 @@ These tests are allowed to WRITE to that database.
 
 **Rules for agents:**
 
-- **Never run the whole integration test suite.** Only run the test
-  modules you were explicitly asked to work on (e.g. `uv run pytest
-  integration-tests/…/test_<module>.py`). Other modules can have
-  mail/Keycloak/SEPA side effects and run for a long time.
+- **Never run integration tests unless the user asks for it**, also not
+  a single module, and do not start their containers
+  (`wsjrdp_scripts-tests-*`). They are not adapted to the
+  wsj27-anmeldung setup yet. If you change code or tests that they
+  cover, check it with lint, types and unit tests, and tell the user
+  that the integration tests did not run.
+- **If the user asks for them, run only the test modules they name**
+  (e.g. `uv run pytest integration-tests/…/test_<module>.py`), never
+  the whole suite. Other modules can have mail/Keycloak/SEPA side
+  effects and run for a long time.
+- **Tests must never talk to real servers.** Use invented tokens and
+  URLs with `.invalid` in the test config.
 - **Do not edit `integration-tests/conftest.py` without an explicit
   request.** It is the safety anchor of the config selection.
 - The setup in `integration-tests/README.md` (pulling/loading a dump

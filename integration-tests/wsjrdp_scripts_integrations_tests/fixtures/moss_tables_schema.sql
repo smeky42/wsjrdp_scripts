@@ -7,9 +7,9 @@
 -- -t moss_transactions -t moss_expenses -t moss_bookings -- then stripped of
 -- everything ahead of the first table (the opening banner, the SET and
 -- set_config('search_path') lines), of the \restrict / \unrestrict
--- meta-commands and of the three FKs leaving this set (-> datev_bookings,
--- -> wsjrdp_camt_transactions); everything else, internal FKs included, is
--- verbatim. REGENERATE after a wagon migration here.
+-- meta-commands and of the four FKs leaving this set (-> datev_bookings,
+-- -> wsjrdp_camt_transactions, -> wsjrdp_internal_transfers); everything else,
+-- internal FKs included, is verbatim. REGENERATE after a wagon migration here.
 
 --
 -- Name: moss_bookings; Type: TABLE; Schema: public; Owner: -
@@ -52,7 +52,16 @@ END) STORED,
     additional_info jsonb DEFAULT '{}'::jsonb NOT NULL,
     sub_row_number integer NOT NULL,
     contribution_subject_link_meta jsonb DEFAULT '{}'::jsonb NOT NULL,
-    CONSTRAINT chk_moss_bookings_account_kind CHECK (((account_kind IS NULL) OR ((account_kind)::text = ANY (ARRAY[('BANK'::character varying)::text, ('TRANSIT'::character varying)::text, ('CLEARING'::character varying)::text, ('LIABILITY'::character varying)::text, ('CREDITOR'::character varying)::text, ('DEBITOR'::character varying)::text, ('INCOME'::character varying)::text, ('EXPENSE'::character varying)::text, ('EQUITY'::character varying)::text, ('UNKNOWN'::character varying)::text]))))
+    moss_line_uuid uuid,
+    expense_subtype character varying,
+    transaction_currency character varying,
+    valuation_base_amount numeric(20,3),
+    gross_percentage numeric(7,2),
+    moss_created_at timestamp(6) without time zone,
+    moss_updated_at timestamp(6) without time zone,
+    dimension_items jsonb DEFAULT '{}'::jsonb NOT NULL,
+    CONSTRAINT chk_moss_bookings_account_kind CHECK (((account_kind IS NULL) OR ((account_kind)::text = ANY (ARRAY[('BANK'::character varying)::text, ('TRANSIT'::character varying)::text, ('CLEARING'::character varying)::text, ('LIABILITY'::character varying)::text, ('CREDITOR'::character varying)::text, ('DEBITOR'::character varying)::text, ('INCOME'::character varying)::text, ('EXPENSE'::character varying)::text, ('EQUITY'::character varying)::text, ('UNKNOWN'::character varying)::text])))),
+    CONSTRAINT chk_moss_bookings_dimension_items CHECK ((jsonb_typeof(dimension_items) = 'object'::text))
 );
 
 
@@ -85,7 +94,7 @@ CREATE TABLE public.moss_expenses (
     updated_at timestamp(6) without time zone,
     moss_transaction_id bigint NOT NULL,
     type character varying NOT NULL,
-    moss_expense_uuid uuid NOT NULL,
+    moss_expense_uuid uuid,
     expense_number integer DEFAULT 1 NOT NULL,
     signed_expense_base_amount numeric(20,3) NOT NULL,
     expense_base_amount numeric(20,3) GENERATED ALWAYS AS (abs(signed_expense_base_amount)) STORED,
@@ -98,7 +107,8 @@ CREATE TABLE public.moss_expenses (
     other_moss_columns jsonb DEFAULT '{}'::jsonb NOT NULL,
     source_file character varying,
     comment text DEFAULT ''::text NOT NULL,
-    additional_info jsonb DEFAULT '{}'::jsonb NOT NULL
+    additional_info jsonb DEFAULT '{}'::jsonb NOT NULL,
+    self_issued_receipt boolean
 );
 
 
@@ -137,7 +147,7 @@ CASE type
     WHEN 'MossReimbursement'::text THEN 'reimbursement'::text
     ELSE 'top_up'::text
 END) STORED,
-    moss_transaction_uuid uuid NOT NULL,
+    moss_transaction_uuid uuid,
     moss_transaction_state character varying,
     status character varying,
     transaction_type character varying,
@@ -234,6 +244,26 @@ END) STORED,
     sender_name character varying,
     value_date date,
     moss_object_uuid uuid GENERATED ALWAYS AS (COALESCE(moss_reimbursement_uuid, moss_invoice_uuid, moss_transaction_uuid)) STORED NOT NULL,
+    internal_transfer_id bigint,
+    moss_status character varying,
+    payment_status character varying,
+    payment_channel character varying,
+    export_status character varying,
+    expense_subtype character varying,
+    receipt_status character varying,
+    einvoice_compliance_status character varying,
+    created_by_moss_user_uuid uuid,
+    payment_recipient_type character varying,
+    payment_recipient_uuid uuid,
+    moss_supplier_uuid uuid,
+    moss_card_uuid uuid,
+    moss_purchase_request_uuids uuid[] DEFAULT '{}'::uuid[] NOT NULL,
+    valuation_base_amount numeric(20,3),
+    card_paid_at timestamp(6) without time zone,
+    moss_created_at timestamp(6) without time zone,
+    moss_updated_at timestamp(6) without time zone,
+    last_seen_at timestamp(6) without time zone,
+    moss_removed_at timestamp(6) without time zone,
     CONSTRAINT chk_moss_transactions_cash_in_transit_account_kind CHECK (((cash_in_transit_account_kind IS NULL) OR ((cash_in_transit_account_kind)::text = ANY (ARRAY[('BANK'::character varying)::text, ('TRANSIT'::character varying)::text, ('CLEARING'::character varying)::text, ('LIABILITY'::character varying)::text, ('CREDITOR'::character varying)::text, ('DEBITOR'::character varying)::text, ('INCOME'::character varying)::text, ('EXPENSE'::character varying)::text, ('EQUITY'::character varying)::text, ('UNKNOWN'::character varying)::text])))),
     CONSTRAINT chk_moss_transactions_moss_balance_account_kind CHECK (((moss_balance_account_kind IS NULL) OR ((moss_balance_account_kind)::text = ANY (ARRAY[('BANK'::character varying)::text, ('TRANSIT'::character varying)::text, ('CLEARING'::character varying)::text, ('LIABILITY'::character varying)::text, ('CREDITOR'::character varying)::text, ('DEBITOR'::character varying)::text, ('INCOME'::character varying)::text, ('EXPENSE'::character varying)::text, ('EQUITY'::character varying)::text, ('UNKNOWN'::character varying)::text])))),
     CONSTRAINT chk_moss_transactions_supplier_account_kind CHECK (((supplier_account_kind IS NULL) OR ((supplier_account_kind)::text = ANY (ARRAY[('BANK'::character varying)::text, ('TRANSIT'::character varying)::text, ('CLEARING'::character varying)::text, ('LIABILITY'::character varying)::text, ('CREDITOR'::character varying)::text, ('DEBITOR'::character varying)::text, ('INCOME'::character varying)::text, ('EXPENSE'::character varying)::text, ('EQUITY'::character varying)::text, ('UNKNOWN'::character varying)::text])))),
@@ -424,6 +454,20 @@ CREATE UNIQUE INDEX index_moss_transactions_invoice_uuid ON public.moss_transact
 --
 
 CREATE UNIQUE INDEX index_moss_transactions_object_uuid ON public.moss_transactions USING btree (moss_object_uuid);
+
+
+--
+-- Name: index_moss_transactions_on_internal_transfer_id; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX index_moss_transactions_on_internal_transfer_id ON public.moss_transactions USING btree (internal_transfer_id) WHERE (internal_transfer_id IS NOT NULL);
+
+
+--
+-- Name: index_moss_transactions_on_supplier_account_number; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX index_moss_transactions_on_supplier_account_number ON public.moss_transactions USING btree (supplier_account_number);
 
 
 --

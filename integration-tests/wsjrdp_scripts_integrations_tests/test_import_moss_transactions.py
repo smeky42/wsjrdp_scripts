@@ -888,26 +888,44 @@ def rw_conn(moss_tables, integration_testing_ctx):
 
 def _plan_transactions(conn, ctx, files):
     """Everything main() does before it branches on ctx.dry_run: read, build,
-    verify the sum invariant, resolve the identities, remember the provenance
+    skip what is inconsistent, resolve the identities, remember the provenance
     of L1/L2 and plan L1. The blank protection of the profile-dependent columns
     comes with the table, so this harness asks for it as little as main() does.
-    Returns (L1 plan, expenses, bookings, origin)."""
+    Returns (L1 plan, expenses, bookings, origin, expense matches)."""
+    skipped: list[str] = []
     by_kind = importer._read_all(list(files))
     transactions, expenses, bookings, pairings, reimbursements = (
-        importer._build_records(by_kind)
+        importer._build_records(by_kind, skipped)
     )
-    importer._verify_sum_invariant(transactions, expenses, bookings)
+    importer._skip_repeated_ids(transactions, expenses, bookings, skipped)
+    importer._skip_inconsistent_transactions(transactions, expenses, bookings, skipped)
     source_files = importer._source_file_by_transaction(by_kind)
 
     importer._require_wagon_schema(conn)
     resolved = importer._resolve_transactions(
-        transactions, importer._load_stored_transactions(conn)
+        transactions,
+        expenses,
+        bookings,
+        importer._load_stored_transactions(conn),
+        skipped,
     )
     origin = importer._apply_resolution(
-        resolved, transactions, expenses, bookings, source_files
+        resolved,
+        transactions,
+        expenses,
+        bookings,
+        source_files,
+        wallet_id=importer._wallet_fin_account_id(conn),
     )
     importer._resolve_invoice_pairings(conn, pairings)
     importer._resolve_reimbursement_pairings(conn, reimbursements)
+    importer._skip_wrong_shell_ids(conn, transactions, expenses, bookings, skipped)
+    matches = importer._match_expenses_under_another_id(
+        conn, transactions, expenses, bookings, skipped
+    )
+    matches = importer._skip_protected_surplus(
+        conn, transactions, expenses, bookings, matches, skipped
+    )
     importer._remember_source_files(origin, TABLE_TRANSACTIONS, transactions)
     importer._remember_source_files(origin, TABLE_EXPENSES, expenses)
 
@@ -919,7 +937,7 @@ def _plan_transactions(conn, ctx, files):
         importer._plannable(transactions, "_transaction_ref"),
         generated_key_columns=("moss_object_uuid",),
     )
-    return transaction_plan, expenses, bookings, origin
+    return transaction_plan, expenses, bookings, origin, matches
 
 
 def run_import(conn, ctx, files, *, now, no_updated_at=False):
@@ -932,8 +950,10 @@ def run_import(conn, ctx, files, *, now, no_updated_at=False):
     of one run exactly once and a test reads the plan that was applied.
 
     `no_updated_at` is the CLI flag of that name, which main() reads from its
-    parsed arguments and hands to the same four calls."""
-    transaction_plan, expenses, bookings, origin = _plan_transactions(conn, ctx, files)
+    parsed arguments and hands to the same calls."""
+    transaction_plan, expenses, bookings, origin, matches = _plan_transactions(
+        conn, ctx, files
+    )
     wallet_id = importer._wallet_fin_account_id(conn)
     importer._apply(
         transaction_plan,
@@ -948,6 +968,9 @@ def run_import(conn, ctx, files, *, now, no_updated_at=False):
     for row in expenses:
         row["moss_transaction_id"] = transaction_ids[importer._transaction_key(row)]
     expense_owners = importer._owner_ids(expenses, TABLE_EXPENSES)
+    matched = importer._set_expense_uuids(
+        conn, matches, now, no_updated_at=no_updated_at
+    )
     expense_plan = importer._plan_for(
         conn,
         ctx,
@@ -966,6 +989,9 @@ def run_import(conn, ctx, files, *, now, no_updated_at=False):
         row["moss_transaction_id"] = transaction_ids[importer._transaction_key(row)]
     importer._remember_source_files(origin, TABLE_BOOKINGS, bookings)
     booking_owners = importer._owner_ids(bookings, TABLE_BOOKINGS)
+    reduced = importer._delete_surplus_bookings(
+        conn, bookings, now, no_updated_at=no_updated_at
+    )
     booking_plan = importer._plan_for(
         conn,
         ctx,
@@ -987,6 +1013,8 @@ def run_import(conn, ctx, files, *, now, no_updated_at=False):
             (expense_plan, expense_owners, TABLE_EXPENSES),
             (booking_plan, booking_owners, TABLE_BOOKINGS),
         )
+        | matched
+        | reduced
         | renumbered,
     )
     return transaction_plan, expense_plan, booking_plan
@@ -998,12 +1026,14 @@ def run_dry(conn, ctx, files):
     the preview returns none of its own, so what it planned for L2/L3 is only
     visible in the log. The preview words its lines after ctx.dry_run, which
     the CLI sets from the flag and this harness therefore sets for the call."""
-    transaction_plan, expenses, bookings, _ = _plan_transactions(conn, ctx, files)
+    transaction_plan, expenses, bookings, _, matches = _plan_transactions(
+        conn, ctx, files
+    )
     known = importer._id_map(conn, TABLE_TRANSACTIONS, ["moss_object_uuid"])
     was_dry = ctx.dry_run_or_none
     ctx.dry_run = True
     try:
-        importer._preview_lower_levels(conn, ctx, known, expenses, bookings)
+        importer._preview_lower_levels(conn, ctx, known, expenses, bookings, matches)
     finally:
         ctx.dry_run = was_dry
     return transaction_plan
@@ -1013,9 +1043,11 @@ def run_preview(conn, ctx, files):
     """The preview of a REAL run: everything main() logs before it asks for the
     approval, with ctx.dry_run left alone. Returns the L1 plan, and the records
     it was given -- which planning must have left usable for the apply path."""
-    transaction_plan, expenses, bookings, _ = _plan_transactions(conn, ctx, files)
+    transaction_plan, expenses, bookings, _, matches = _plan_transactions(
+        conn, ctx, files
+    )
     known = importer._id_map(conn, TABLE_TRANSACTIONS, ["moss_object_uuid"])
-    importer._preview_lower_levels(conn, ctx, known, expenses, bookings)
+    importer._preview_lower_levels(conn, ctx, known, expenses, bookings, matches)
     return transaction_plan, expenses, bookings
 
 
@@ -1330,6 +1362,15 @@ def _records(caplog, logger_name: str, level: int) -> list[str]:
 
 def importer_records(caplog, level: int) -> list[str]:
     return _records(caplog, IMPORTER_LOGGER, level)
+
+
+def skipped_lines(caplog) -> list[str]:
+    """One line per transaction that the importer skipped."""
+    return [
+        message
+        for message in importer_records(caplog, logging.WARNING)
+        if message.startswith("SKIPPED ")
+    ]
 
 
 def plan_builder_records(caplog, level: int) -> list[str]:
@@ -1700,6 +1741,111 @@ class Test_import_moss_transactions_keys:
         assert len(without_details) == 1
         assert without_details[0].startswith("balance-movements_P2.csv:")
 
+    def test_a_payment_completes_the_stored_unpaid_transactions(
+        self, rw_conn, ctx, tmp_path
+    ):
+        """An invoice and a reimbursement stored without a payment keep their
+        row and its comment, and take the Transaction ID, the wallet and the
+        booking date from the export that carries the payment."""
+        files = write_exports(tmp_path / "P1", "P1")
+        run_import(rw_conn, ctx, files, now=NOW)
+        payment = (
+            "SELECT id, moss_transaction_uuid, all_moss_transaction_uuids,"
+            " fin_account_id, booking_date FROM moss_transactions ORDER BY id"
+        )
+        paid = rw_conn.execute(payment).fetchall()
+        assert all(row[3] is not None for row in paid)
+        rw_conn.execute(
+            "UPDATE moss_transactions SET moss_transaction_uuid = NULL,"
+            " all_moss_transaction_uuids = '{}', fin_account_id = NULL,"
+            " booking_date = NULL, comment = 'open'"
+            " WHERE type IN ('MossInvoice', 'MossReimbursement')"
+        )
+
+        plans = run_import(rw_conn, ctx, files, now=LATER)
+
+        assert [plan_counts(plan) for plan in plans] == [(0, 2), (0, 0), (0, 0)]
+        assert rw_conn.execute(payment).fetchall() == paid
+        stored = transactions_by_type(rw_conn)
+        assert stored["MossInvoice"]["comment"] == "open"
+        assert stored["MossReimbursement"]["comment"] == "open"
+
+    def test_an_unpaid_transaction_outside_the_export_does_not_stop_the_run(
+        self, rw_conn, ctx, tmp_path
+    ):
+        rw_conn.execute(
+            "INSERT INTO moss_transactions (type, moss_invoice_uuid,"
+            " signed_total_base_amount) VALUES ('MossInvoice', %s, -5)",
+            (fixed_uuid("unpaid invoice"),),
+        )
+
+        run_import(rw_conn, ctx, write_exports(tmp_path / "P1", "P1"), now=NOW)
+
+        assert counts(rw_conn) == (L1_ROWS + 1, L2_ROWS, L3_ROWS)
+
+    def test_a_wrong_sum_in_the_export_skips_the_transaction(
+        self, rw_conn, ctx, tmp_path, caplog
+    ):
+        files = write_exports(tmp_path / "P1", "P1")
+        card_rows = [dict(row, **{"Total Amount": "-99.00"}) for row in _card_rows()]
+        _write_csv(pathlib.Path(files[0]), CARD_HEADERS, card_rows)
+
+        with caplog.at_level(logging.INFO, logger=IMPORTER_LOGGER):
+            run_import(rw_conn, ctx, files, now=NOW)
+
+        lines = skipped_lines(caplog)
+        assert len(lines) == 1
+        assert "(MossCardTransaction): the export is inconsistent" in lines[0]
+        assert set(transactions_by_type(rw_conn)) == {
+            "MossInvoice",
+            "MossReimbursement",
+            "MossTopUp",
+        }
+
+    def test_overlapping_exports_with_the_same_rows_are_read_once(
+        self, rw_conn, ctx, tmp_path, caplog
+    ):
+        first = write_exports(tmp_path / "first", "P1")
+        second = write_exports(tmp_path / "second", "P1")
+        rows = [dict(row, **{"Row Number": "99"}) for row in _reimbursement_rows()]
+        _write_csv(pathlib.Path(second[2]), REIMBURSEMENT_HEADERS, rows)
+
+        with caplog.at_level(logging.INFO, logger=IMPORTER_LOGGER):
+            run_import(rw_conn, ctx, [*first, *second], now=NOW)
+
+        assert skipped_lines(caplog) == []
+        assert detail_gate_lines(caplog) == []
+        assert counts(rw_conn) == (L1_ROWS, L2_ROWS, L3_ROWS)
+        plans = run_import(rw_conn, ctx, first, now=LATER)
+        assert [plan_counts(plan) for plan in plans] == [(0, 0), (0, 0), (0, 0)]
+
+    def test_overlapping_exports_with_other_rows_skip_the_transaction(
+        self, rw_conn, ctx, tmp_path, caplog
+    ):
+        first = write_exports(tmp_path / "first", "P1")
+        second = write_exports(tmp_path / "second", "P1", top_up_amount="26.00")
+
+        with caplog.at_level(logging.INFO, logger=IMPORTER_LOGGER):
+            run_import(rw_conn, ctx, [*first, *second], now=NOW)
+
+        lines = skipped_lines(caplog)
+        assert len(lines) == 1
+        assert "(MossTopUp): a row occurs twice" in lines[0]
+        assert "MossTopUp" not in transactions_by_type(rw_conn)
+        assert len(transactions_by_type(rw_conn)) == L1_ROWS - 1
+
+    def test_a_missing_wallet_is_filled_on_every_kind(self, rw_conn, ctx, tmp_path):
+        files = write_exports(tmp_path / "P1", "P1")
+        run_import(rw_conn, ctx, files, now=NOW)
+        rw_conn.execute("UPDATE moss_transactions SET fin_account_id = NULL")
+
+        plans = run_import(rw_conn, ctx, files, now=LATER)
+
+        assert [plan_counts(plan) for plan in plans] == [(0, L1_ROWS), (0, 0), (0, 0)]
+        assert rw_conn.execute(
+            "SELECT count(*) FROM moss_transactions WHERE fin_account_id IS NULL"
+        ).fetchone() == (0,)
+
     def test_second_profile_keeps_the_columns_it_does_not_carry(
         self, rw_conn, ctx, tmp_path
     ):
@@ -1847,7 +1993,7 @@ class Test_import_moss_transactions_keys:
         assert transactions_by_type(rw_conn) == stored
         assert counts(rw_conn) == (L1_ROWS, L2_ROWS, L3_ROWS)
 
-    def test_ambiguous_top_up_heuristic_is_a_conflict(
+    def test_ambiguous_top_up_heuristic_skips_the_top_up(
         self, rw_conn, ctx, tmp_path, caplog
     ):
         """Two stored top-ups with the same booking date and amount: the
@@ -1869,19 +2015,18 @@ class Test_import_moss_transactions_keys:
         assert before == (L1_ROWS + 1, L2_ROWS, L3_ROWS)
 
         with caplog.at_level(logging.INFO, logger=IMPORTER_LOGGER):
-            with pytest.raises(SystemExit) as excinfo:
-                run_import(rw_conn, ctx, write_exports(base / "P2", "P2"), now=LATER)
-        assert excinfo.value.code == 1
-        conflicts = [
-            message
-            for message in importer_records(caplog, logging.ERROR)
-            if message.startswith("identity conflict")
-        ]
-        assert any("the heuristic cannot decide" in message for message in conflicts)
-        # The run stops BEFORE the first plan: nothing was written.
+            plans = run_import(
+                rw_conn, ctx, write_exports(base / "P2", "P2"), now=LATER
+            )
+        lines = skipped_lines(caplog)
+        assert len(lines) == 1
+        assert "(MossTopUp)" in lines[0]
+        assert "the heuristic cannot decide" in lines[0]
+        # The two payouts of the same export got their new Transaction ID.
+        assert plan_counts(plans[0]) == (0, 2)
         assert counts(rw_conn) == before
 
-    def test_transaction_id_of_another_kind_is_a_conflict(
+    def test_transaction_id_of_another_kind_skips_the_transaction(
         self, rw_conn, ctx, tmp_path, caplog
     ):
         """A reimbursement payout arriving under the stored top-up's
@@ -1896,18 +2041,36 @@ class Test_import_moss_transactions_keys:
             reimbursement_payout=wallet_uuid("P1", "top-up"),
         )
         with caplog.at_level(logging.INFO, logger=IMPORTER_LOGGER):
-            with pytest.raises(SystemExit) as excinfo:
-                run_import(rw_conn, ctx, hostile, now=LATER)
-        assert excinfo.value.code == 1
-        conflicts = [
-            message
-            for message in importer_records(caplog, logging.ERROR)
-            if message.startswith("identity conflict")
-        ]
+            run_import(rw_conn, ctx, hostile, now=LATER)
         assert any(
-            "is stored on the transaction" in message for message in conflicts
-        ), conflicts
+            "(MossReimbursement)" in line and "is stored on the transaction" in line
+            for line in skipped_lines(caplog)
+        )
         assert counts(rw_conn) == before
+
+    def test_a_transaction_id_stored_twice_skips_only_its_transactions(
+        self, rw_conn, ctx, tmp_path, caplog
+    ):
+        """The stored contradiction stays, and the other transactions of the
+        export are imported."""
+        files = write_exports(tmp_path / "P1", "P1")
+        run_import(rw_conn, ctx, files, now=NOW)
+        rw_conn.execute(
+            "UPDATE moss_transactions SET all_moss_transaction_uuids ="
+            " all_moss_transaction_uuids || %s::uuid"
+            " WHERE type IN ('MossInvoice', 'MossReimbursement')",
+            (fixed_uuid("shared id"),),
+        )
+        rw_conn.execute("UPDATE moss_transactions SET fin_account_id = NULL")
+
+        with caplog.at_level(logging.INFO, logger=IMPORTER_LOGGER):
+            run_import(rw_conn, ctx, files, now=LATER)
+
+        assert len(skipped_lines(caplog)) == 2
+        assert rw_conn.execute(
+            "SELECT type FROM moss_transactions WHERE fin_account_id IS NULL"
+            " ORDER BY type"
+        ).fetchall() == [("MossInvoice",), ("MossReimbursement",)]
 
     def test_post_run_checks_catch_a_broken_shell_expense(
         self, rw_conn, ctx, tmp_path, caplog
@@ -2863,6 +3026,464 @@ class Test_import_moss_transactions_split_reorder:
         assert [row["sub_row_number"] for row in after] == [1]
         assert after[0]["signed_base_amount"] == decimal.Decimal(OTHER_TOP_UP_AMOUNT)
         assert counts(rw_conn) == (L1_ROWS, L2_ROWS, L3_ROWS)
+
+
+def store_as_api_rows(conn) -> None:
+    """Turn the stored rows into rows that only the Moss API knows: no source
+    file, and no id for the expenses of a reimbursement."""
+    for table in (TABLE_TRANSACTIONS, TABLE_EXPENSES, TABLE_BOOKINGS):
+        conn.execute(f"UPDATE {table} SET source_file = NULL")  # noqa: S608 - fixed identifiers
+    conn.execute(
+        "UPDATE moss_expenses SET moss_expense_uuid = NULL, comment = 'from the API'"
+        " WHERE type = 'MossReimbursementExpense'"
+    )
+
+
+def reimbursement_expense_ids(conn) -> list[tuple]:
+    """(id, comment, moss_expense_uuid) of the reimbursement's expenses."""
+    return conn.execute(
+        "SELECT id, comment, moss_expense_uuid FROM moss_expenses"
+        " WHERE type = 'MossReimbursementExpense' ORDER BY id"
+    ).fetchall()
+
+
+def add_booking_before_the_last(conn, object_uuid, **columns) -> int:
+    """Give the last expense of a transaction one more booking, before its last
+    one. Returns the id of the new booking."""
+    last, expense_id, transaction_id, number = conn.execute(
+        "SELECT b.id, b.moss_expense_id, b.moss_transaction_id, b.sub_row_number"
+        " FROM moss_bookings b"
+        " JOIN moss_transactions t ON t.id = b.moss_transaction_id"
+        " JOIN moss_expenses e ON e.id = b.moss_expense_id"
+        " WHERE t.moss_object_uuid = %s"
+        " ORDER BY e.expense_number DESC, b.sub_row_number DESC LIMIT 1",
+        (object_uuid,),
+    ).fetchone()
+    conn.execute(
+        "UPDATE moss_bookings SET sub_row_number = %s WHERE id = %s",
+        (number + 1, last),
+    )
+    values = {
+        "moss_expense_id": expense_id,
+        "moss_transaction_id": transaction_id,
+        "sub_row_number": number,
+        "account_number": EXPENSE_ACCOUNT_THREE,
+        "signed_base_amount": decimal.Decimal("-1.00"),
+    } | columns
+    names = ", ".join(values)
+    marks = ", ".join(["%s"] * len(values))
+    return conn.execute(
+        f"INSERT INTO moss_bookings ({names}) VALUES ({marks}) RETURNING id",  # noqa: S608 - fixed identifiers
+        list(values.values()),
+    ).fetchone()[0]
+
+
+class Test_import_moss_transactions_rows_of_the_api:
+    """An API sync stored the rows first. The export then has to find them."""
+
+    @pytest.mark.parametrize("stored_order", [EXPENSES_NORMAL, EXPENSES_SWAPPED])
+    def test_expenses_without_an_id_take_it_from_the_export(
+        self, rw_conn, ctx, tmp_path, stored_order
+    ):
+        stored = write_exports(
+            tmp_path / "stored", "P1", reimbursement_expenses=stored_order
+        )
+        run_import(rw_conn, ctx, stored, now=NOW)
+        before = reimbursement_expense_ids(rw_conn)
+        rows = counts(rw_conn)
+        store_as_api_rows(rw_conn)
+        files = write_exports(tmp_path / "P1", "P1")
+
+        run_import(rw_conn, ctx, files, now=LATER)
+
+        assert reimbursement_expense_ids(rw_conn) == [
+            (row_id, "from the API", expense_uuid) for row_id, _, expense_uuid in before
+        ]
+        assert reimbursement_expense_rows(rw_conn) == expected_reimbursement_expenses(
+            [EXPENSE_A_UUID, EXPENSE_B_UUID]
+        )
+        assert counts(rw_conn) == rows
+        plans = run_import(rw_conn, ctx, files, now=LATER)
+        assert [plan_counts(plan) for plan in plans] == [(0, 0), (0, 0), (0, 0)]
+
+    @pytest.mark.parametrize(
+        "exports",
+        [
+            pytest.param({"splits": SPLITS_CHANGED_ACCOUNT}, id="other account"),
+            pytest.param({"splits": SPLITS_SWAPPED}, id="other order of the splits"),
+        ],
+    )
+    def test_an_expense_is_found_after_a_change_in_moss(
+        self, rw_conn, ctx, tmp_path, exports
+    ):
+        run_import(rw_conn, ctx, write_exports(tmp_path / "P1", "P1"), now=NOW)
+        before = reimbursement_expense_ids(rw_conn)
+        store_as_api_rows(rw_conn)
+
+        changed = write_exports(tmp_path / "changed", "P1", **exports)
+        run_import(rw_conn, ctx, changed, now=LATER)
+
+        assert [(row[0], row[2]) for row in reimbursement_expense_ids(rw_conn)] == [
+            (row[0], row[2]) for row in before
+        ]
+
+    def test_equal_expenses_are_matched_in_their_order(self, rw_conn, ctx, tmp_path):
+        files = write_exports(
+            tmp_path / "P1", "P1", reimbursement_expenses=EXPENSES_AMBIGUOUS
+        )
+        run_import(rw_conn, ctx, files, now=NOW)
+        before = reimbursement_expense_ids(rw_conn)
+        store_as_api_rows(rw_conn)
+
+        run_import(rw_conn, ctx, files, now=LATER)
+
+        assert [(row[0], row[2]) for row in reimbursement_expense_ids(rw_conn)] == [
+            (row[0], row[2]) for row in before
+        ]
+
+    @staticmethod
+    def change_stored_amounts(conn, expense_numbers) -> None:
+        """What the API stored before Moss changed the amounts."""
+        conn.execute(
+            "UPDATE moss_bookings b SET signed_base_amount = -99"
+            " FROM moss_expenses e WHERE e.id = b.moss_expense_id"
+            " AND e.type = 'MossReimbursementExpense'"
+            " AND e.expense_number = ANY(%s)",
+            (expense_numbers,),
+        )
+        conn.execute(
+            "UPDATE moss_expenses SET signed_expense_base_amount = -99"
+            " WHERE type = 'MossReimbursementExpense' AND expense_number = ANY(%s)",
+            (expense_numbers,),
+        )
+
+    def test_one_expense_with_another_amount_is_matched_with_a_warning(
+        self, rw_conn, ctx, tmp_path, caplog
+    ):
+        files = write_exports(tmp_path / "P1", "P1")
+        run_import(rw_conn, ctx, files, now=NOW)
+        before = reimbursement_expense_ids(rw_conn)
+        store_as_api_rows(rw_conn)
+        self.change_stored_amounts(rw_conn, [1])
+
+        with caplog.at_level(logging.INFO, logger=IMPORTER_LOGGER):
+            run_import(rw_conn, ctx, files, now=LATER)
+
+        assert [(row[0], row[2]) for row in reimbursement_expense_ids(rw_conn)] == [
+            (row[0], row[2]) for row in before
+        ]
+        assert reimbursement_expense_rows(rw_conn) == expected_reimbursement_expenses(
+            [EXPENSE_A_UUID, EXPENSE_B_UUID]
+        )
+        assert any(
+            "is matched to the only expense left in the export" in message
+            for message in importer_records(caplog, logging.WARNING)
+        )
+
+    def test_a_reimbursement_with_two_unknown_expenses_is_skipped(
+        self, rw_conn, ctx, tmp_path, caplog
+    ):
+        """The other transactions of the export are imported."""
+        files = write_exports(tmp_path / "P1", "P1")
+        run_import(rw_conn, ctx, files, now=NOW)
+        store_as_api_rows(rw_conn)
+        self.change_stored_amounts(rw_conn, [1, 2])
+        rw_conn.execute(
+            "UPDATE moss_transactions SET fin_account_id = NULL, booking_date = NULL"
+        )
+        before = reimbursement_expense_ids(rw_conn)
+
+        with caplog.at_level(logging.INFO, logger=IMPORTER_LOGGER):
+            run_import(rw_conn, ctx, files, now=LATER)
+
+        assert (
+            f"SKIPPED {REIMBURSEMENT_UUID} (MossReimbursement): 2 stored "
+            "expense(s) match no expense of the export"
+        ) in importer_records(caplog, logging.WARNING)
+        assert reimbursement_expense_ids(rw_conn) == before
+        assert rw_conn.execute(
+            "SELECT type FROM moss_transactions WHERE booking_date IS NULL"
+        ).fetchall() == [("MossReimbursement",)]
+
+    @pytest.mark.parametrize("changed", [[EXPENSE_B_UUID], list(EXPENSE_AMOUNTS)])
+    def test_an_expense_keeps_its_row_when_moss_changes_its_id(
+        self, rw_conn, ctx, tmp_path, caplog, changed
+    ):
+        """Also for rows that come from an export, not from the API."""
+        files = write_exports(tmp_path / "P1", "P1")
+        run_import(rw_conn, ctx, files, now=NOW)
+        before = reimbursement_expense_ids(rw_conn)
+        rows = counts(rw_conn)
+        for expense_uuid in changed:
+            rw_conn.execute(
+                "UPDATE moss_expenses SET moss_expense_uuid = %s"
+                " WHERE moss_expense_uuid = %s",
+                (fixed_uuid(f"former id of {expense_uuid}"), expense_uuid),
+            )
+
+        with caplog.at_level(logging.INFO, logger=IMPORTER_LOGGER):
+            run_import(rw_conn, ctx, files, now=LATER)
+
+        assert reimbursement_expense_ids(rw_conn) == before
+        assert counts(rw_conn) == rows
+        assert (
+            f"{len(changed)} stored expense(s) take their id from the export: "
+            f"0 had none, {len(changed)} had another one."
+        ) in importer_records(caplog, logging.INFO)
+
+    @pytest.mark.parametrize("object_uuid", [REIMBURSEMENT_UUID, INVOICE_UUID])
+    def test_a_surplus_booking_of_the_api_is_deleted(
+        self, rw_conn, ctx, tmp_path, object_uuid
+    ):
+        """The bookings around it keep their rows and what is noted on them."""
+        files = write_exports(tmp_path / "P1", "P1")
+        run_import(rw_conn, ctx, files, now=NOW)
+        rw_conn.execute("UPDATE moss_bookings SET comment = 'note ' || id")
+        content = (
+            "SELECT id, moss_expense_id, sub_row_number, account_number,"
+            " signed_base_amount, comment FROM moss_bookings ORDER BY id"
+        )
+        before = rw_conn.execute(content).fetchall()
+        store_as_api_rows(rw_conn)
+        add_booking_before_the_last(rw_conn, object_uuid)
+
+        run_import(rw_conn, ctx, files, now=LATER)
+
+        assert rw_conn.execute(content).fetchall() == before
+
+    @pytest.mark.parametrize(
+        "columns",
+        [
+            pytest.param({"comment": "a note"}, id="note"),
+            pytest.param({"source_file": "older.csv"}, id="from an export"),
+            pytest.param(
+                {"contribution_subject_id": 1, "contribution_subject_type": "Person"},
+                id="link",
+            ),
+        ],
+    )
+    def test_a_protected_surplus_booking_skips_the_transaction(
+        self, rw_conn, ctx, tmp_path, caplog, columns
+    ):
+        """The other transactions of the export are imported."""
+        files = write_exports(tmp_path / "P1", "P1")
+        run_import(rw_conn, ctx, files, now=NOW)
+        store_as_api_rows(rw_conn)
+        add_booking_before_the_last(rw_conn, INVOICE_UUID, **columns)
+        rw_conn.execute(
+            "UPDATE moss_transactions SET fin_account_id = NULL, booking_date = NULL"
+        )
+        rows = counts(rw_conn)
+
+        with caplog.at_level(logging.INFO, logger=IMPORTER_LOGGER):
+            run_import(rw_conn, ctx, files, now=LATER)
+
+        assert any(
+            message.startswith(
+                f"SKIPPED {INVOICE_UUID} (MossInvoice): 1 stored booking(s) too many, "
+            )
+            for message in importer_records(caplog, logging.WARNING)
+        )
+        assert counts(rw_conn) == rows
+        assert rw_conn.execute(
+            "SELECT type FROM moss_transactions WHERE booking_date IS NULL"
+        ).fetchall() == [("MossInvoice",)]
+
+    def test_a_reimbursement_is_skipped_when_an_expense_left_the_export(
+        self, rw_conn, ctx, tmp_path, caplog
+    ):
+        files = write_exports(tmp_path / "P1", "P1")
+        run_import(rw_conn, ctx, files, now=NOW)
+        rw_conn.execute(
+            "INSERT INTO moss_expenses (moss_transaction_id, type, expense_number,"
+            " moss_expense_uuid, signed_expense_base_amount)"
+            " SELECT id, 'MossReimbursementExpense', 3, %s, -7"
+            " FROM moss_transactions WHERE type = 'MossReimbursement'",
+            (fixed_uuid("removed expense"),),
+        )
+        rows = counts(rw_conn)
+
+        with caplog.at_level(logging.INFO, logger=IMPORTER_LOGGER):
+            run_import(rw_conn, ctx, files, now=LATER)
+
+        assert (
+            f"SKIPPED {REIMBURSEMENT_UUID} (MossReimbursement): 1 stored "
+            "expense(s) match no expense of the export"
+        ) in importer_records(caplog, logging.WARNING)
+        assert counts(rw_conn) == rows
+
+    def test_cli_lists_the_skipped_transactions_at_the_end(
+        self, rw_conn, integration_testing_ctx, tmp_path
+    ):
+        rw_conn.rollback()
+        files = write_exports(tmp_path / "P1", "P1", reimbursement_notes_disagree=True)
+
+        result = pytest_wsjrdp2027.uv_run(
+            [str(IMPORTER_PATH), "--dry-run", *files],
+            ctx=integration_testing_ctx,
+            stdout=subprocess.PIPE,
+            text=True,
+        )
+
+        assert result.returncode == 0
+        end = result.stdout[result.stdout.index("Nothing applied.") :]
+        assert "1 transaction(s) skipped, not imported:" in end
+        assert "(MossReimbursement): texts do" in end
+
+    def test_a_protected_booking_of_zero_in_front_is_skipped(
+        self, rw_conn, ctx, tmp_path, caplog
+    ):
+        """It has the place of another booking, so it cannot stay."""
+        files = write_exports(tmp_path / "P1", "P1")
+        run_import(rw_conn, ctx, files, now=NOW)
+        store_as_api_rows(rw_conn)
+        add_booking_before_the_last(
+            rw_conn, INVOICE_UUID, signed_base_amount=0, comment="a note"
+        )
+        content = "SELECT id, sub_row_number, comment FROM moss_bookings ORDER BY id"
+        before = rw_conn.execute(content).fetchall()
+
+        with caplog.at_level(logging.INFO, logger=IMPORTER_LOGGER):
+            run_import(rw_conn, ctx, files, now=LATER)
+
+        assert any(
+            message.startswith(f"SKIPPED {INVOICE_UUID} ")
+            for message in importer_records(caplog, logging.WARNING)
+        )
+        assert rw_conn.execute(content).fetchall() == before
+
+    def test_a_note_does_not_move_to_a_booking_with_another_amount(
+        self, rw_conn, ctx, tmp_path
+    ):
+        files = write_exports(tmp_path / "P1", "P1")
+        run_import(rw_conn, ctx, files, now=NOW)
+        store_as_api_rows(rw_conn)
+        rw_conn.execute(
+            "UPDATE moss_bookings SET signed_base_amount = signed_base_amount - 100"
+        )
+        add_booking_before_the_last(rw_conn, INVOICE_UUID, comment="a note")
+        content = (
+            "SELECT b.* FROM moss_bookings b JOIN moss_transactions t"
+            " ON t.id = b.moss_transaction_id WHERE t.moss_object_uuid = %s"
+            " ORDER BY b.id"
+        )
+        before = rw_conn.execute(content, (INVOICE_UUID,)).fetchall()
+
+        run_import(rw_conn, ctx, files, now=LATER)
+
+        assert rw_conn.execute(content, (INVOICE_UUID,)).fetchall() == before
+
+    @pytest.mark.parametrize("expense_uuid", [None, fixed_uuid("another expense")])
+    @pytest.mark.parametrize("kind", ["CardTransaction", "Invoice", "TopUp"])
+    def test_a_shell_expense_with_a_wrong_id_skips_only_its_transaction(
+        self, rw_conn, ctx, tmp_path, caplog, kind, expense_uuid
+    ):
+        files = write_exports(tmp_path / "P1", "P1")
+        run_import(rw_conn, ctx, files, now=NOW)
+        store_as_api_rows(rw_conn)
+        rw_conn.execute(
+            "UPDATE moss_expenses SET moss_expense_uuid = %s WHERE type = %s",
+            (expense_uuid, f"Moss{kind}Expense"),
+        )
+        rw_conn.execute("UPDATE moss_transactions SET booking_date = NULL")
+        rows = counts(rw_conn)
+
+        with caplog.at_level(logging.INFO, logger=IMPORTER_LOGGER):
+            run_import(rw_conn, ctx, files, now=LATER)
+
+        assert any(
+            message.startswith("SKIPPED ") and f"(Moss{kind})" in message
+            for message in importer_records(caplog, logging.WARNING)
+        )
+        assert counts(rw_conn) == rows
+        assert rw_conn.execute(
+            "SELECT type FROM moss_transactions WHERE booking_date IS NULL"
+        ).fetchall() == [(f"Moss{kind}",)]
+
+    def test_bookings_under_other_numbers_are_renumbered(self, rw_conn, ctx, tmp_path):
+        files = write_exports(tmp_path / "P1", "P1")
+        run_import(rw_conn, ctx, files, now=NOW)
+        content = (
+            "SELECT id, sub_row_number, signed_base_amount FROM moss_bookings"
+            " ORDER BY id"
+        )
+        before = rw_conn.execute(content).fetchall()
+        store_as_api_rows(rw_conn)
+        rw_conn.execute("UPDATE moss_bookings SET sub_row_number = sub_row_number + 1")
+
+        run_import(rw_conn, ctx, files, now=LATER)
+
+        assert rw_conn.execute(content).fetchall() == before
+
+    def test_an_expense_of_zero_that_has_a_needed_number_is_skipped(
+        self, rw_conn, ctx, tmp_path, caplog
+    ):
+        files = write_exports(tmp_path / "P1", "P1")
+        run_import(rw_conn, ctx, files, now=NOW)
+        rw_conn.execute(
+            "UPDATE moss_expenses SET expense_number = 3 WHERE moss_expense_uuid = %s",
+            (EXPENSE_B_UUID,),
+        )
+        rw_conn.execute(
+            "INSERT INTO moss_expenses (moss_transaction_id, type, expense_number,"
+            " moss_expense_uuid, signed_expense_base_amount)"
+            " SELECT moss_transaction_id, type, 2, %s, 0 FROM moss_expenses"
+            " WHERE moss_expense_uuid = %s",
+            (fixed_uuid("expense of zero"), EXPENSE_B_UUID),
+        )
+        before = reimbursement_expense_rows(rw_conn)
+
+        with caplog.at_level(logging.INFO, logger=IMPORTER_LOGGER):
+            run_import(rw_conn, ctx, files, now=LATER)
+
+        assert any(
+            message.startswith(f"SKIPPED {REIMBURSEMENT_UUID} ")
+            for message in importer_records(caplog, logging.WARNING)
+        )
+        assert reimbursement_expense_rows(rw_conn) == before
+
+    def test_an_expense_left_under_another_number_is_not_guessed(
+        self, rw_conn, ctx, tmp_path
+    ):
+        """Moss changed both amounts, one of them to the old one of the other."""
+        files = write_exports(tmp_path / "P1", "P1")
+        run_import(rw_conn, ctx, files, now=NOW)
+        store_as_api_rows(rw_conn)
+        for number, amount in ((1, -9), (2, -7)):
+            rw_conn.execute(
+                "UPDATE moss_expenses SET signed_expense_base_amount = %s"
+                " WHERE type = 'MossReimbursementExpense' AND expense_number = %s",
+                (amount, number),
+            )
+        before = reimbursement_expense_ids(rw_conn)
+
+        run_import(rw_conn, ctx, files, now=LATER)
+
+        assert reimbursement_expense_ids(rw_conn) == before
+
+    def test_the_dry_run_reports_both_and_writes_nothing(
+        self, rw_conn, ctx, tmp_path, caplog
+    ):
+        files = write_exports(tmp_path / "P1", "P1")
+        run_import(rw_conn, ctx, files, now=NOW)
+        store_as_api_rows(rw_conn)
+        add_booking_before_the_last(rw_conn, REIMBURSEMENT_UUID)
+        before = (reimbursement_expense_ids(rw_conn), counts(rw_conn))
+
+        with caplog.at_level(logging.INFO, logger=IMPORTER_LOGGER):
+            run_dry(rw_conn, ctx, files)
+
+        assert preview_lines(caplog) == [
+            (
+                f"{DRY_RUN_LABEL}2 stored expense(s) would take their id from the "
+                "export; the plan above counts them as INSERTs."
+            ),
+            (
+                f"{DRY_RUN_LABEL}1 surplus booking(s) would be deleted and 1 "
+                "other(s) renumbered; the plan below is the one BEFORE that."
+            ),
+        ]
+        assert (reimbursement_expense_ids(rw_conn), counts(rw_conn)) == before
 
 
 class Test_import_moss_transactions_no_updated_at:
